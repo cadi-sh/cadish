@@ -57,7 +57,7 @@ spec:
       #         mountPath: /var/lib/cadish
       containers:
         - name: cadish
-          image: ghcr.io/cadi-sh/cadish:0.2.2
+          image: ghcr.io/cadi-sh/cadish:0.2.3
           args:
             - run
             - -config
