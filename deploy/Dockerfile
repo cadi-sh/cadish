@@ -8,7 +8,7 @@
 
 # Base images pinned by digest (supply-chain: a tag is mutable, a digest is not).
 # Keep the human tag in the comment so Dependabot can bump both together.
-FROM golang:1.26.4@sha256:32c0e6e5c4f6707717051091b4d0b077464a679eaab563e11474efc5328e2aa5 AS build
+FROM golang:1.26.4@sha256:f96cc555eb8db430159a3aa6797cd5bae561945b7b0fe7d0e284c63a3b291609 AS build
 WORKDIR /src
 # Cache module downloads separately from the source for faster rebuilds.
 COPY go.mod go.sum* ./
