@@ -131,7 +131,7 @@ func runEdgeBuild(cfgPath, out, bundle string, strict, asJSON bool, stdout, stde
 			fmt.Fprintf(stderr, "cadish edge build: %v\n", perr)
 			return 1
 		}
-		sites = append(sites, edgeSite{hosts: strings.Join(p.EdgeHosts(), ","), ir: ir, rep: rep})
+		sites = append(sites, edgeSite{hosts: strings.Join(p.ViewHosts(), ","), ir: ir, rep: rep})
 	}
 
 	// Write the IR JSON. With -o - everything goes to stdout (an array when multiple
@@ -446,7 +446,7 @@ func runEdgeDeploy(cfgPath, origin string, stdout, stderr io.Writer, allowPublic
 		// PUBLIC bundle (ValueExposed). Refuse to upload such a bundle.
 		// The ForcedPass gate is always enforced. The ValueExposed gate can be
 		// acknowledged with -allow-public-values (only after reviewing the warnings).
-		if abortEdgeDeployUnsafe(strings.Join(p.EdgeHosts(), ","), rep, stderr, allowPublicValues) {
+		if abortEdgeDeployUnsafe(strings.Join(p.ViewHosts(), ","), rep, stderr, allowPublicValues) {
 			return 1
 		}
 		src, berr := edgebundle.Bundle(ir)
@@ -567,9 +567,9 @@ func runEdgeManageRoutes(cfgPath, action string, stdout, stderr io.Writer) int {
 // do not set bindings). Routes default to the site hosts (`host/*`) when the edge
 // block lists none.
 func deployConfigFor(p *pipeline.Pipeline, origin string) (edgedeploy.Config, error) {
-	d := p.EdgeDeployConfig()
+	d := p.ViewDeployConfig()
 	if !d.Configured {
-		return edgedeploy.Config{}, fmt.Errorf("site %s has no `edge { }` block — add account/zone/worker/route to deploy", strings.Join(p.EdgeHosts(), ","))
+		return edgedeploy.Config{}, fmt.Errorf("site %s has no `edge { }` block — add account/zone/worker/route to deploy", strings.Join(p.ViewHosts(), ","))
 	}
 	account := d.Account
 	if account == "" {
@@ -583,7 +583,7 @@ func deployConfigFor(p *pipeline.Pipeline, origin string) (edgedeploy.Config, er
 	}
 	routes := d.Routes
 	if len(routes) == 0 {
-		routes = deriveRoutes(p.EdgeHosts())
+		routes = deriveRoutes(p.ViewHosts())
 	}
 	cfg := edgedeploy.Config{
 		AccountID:  account,
@@ -592,7 +592,7 @@ func deployConfigFor(p *pipeline.Pipeline, origin string) (edgedeploy.Config, er
 		Routes:     routes,
 		OriginURL:  origin,
 	}
-	if p.EdgeUsesKV() {
+	if p.ViewUsesKV() {
 		ns := d.KVNamespace
 		if ns == "" {
 			ns = d.Worker + "-cache"

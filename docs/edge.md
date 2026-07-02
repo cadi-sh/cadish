@@ -139,9 +139,9 @@ reason — never silently dropped — and surfaced in the coverage report.
 | `cache_ttl` (ttl / grace / hit_for_miss / **`max_stale`**, D70 — the edge bounds stale-on-error to the configured window) | |
 | `cache_credentialed` (D101) — origin-authoritative caching of in-scope credentialed requests: the worker skips the credential bypass and stores under the SHARED key **only** on a positive in-scope `cache_ttl` signal (fail-closed — no signal ⇒ not stored), stripping the per-user Set-Cookie/weak controls before store | |
 | `storage` (tier intent) | |
-| `respond`, `redirect` (regex + scoped + map; `no_store` modifier — see below) | |
+| `respond`, `redirect` (regex + scoped + map; `no_store` modifier — see below; the `{ header … }` block — literal operator header ops on the short-circuit response, `recv.respond[].headers` / `recv.redirect[].headers`, CAD-3) | |
 | `strip_cookies`, `cors` | |
-| `header` (set/append/remove, `+cache_status`, `+cache_key`, `+cache_age`, dynamic `{…}` values incl. `{device}` and `{query.NAME}`) | `purge` — **all** forms (single-key + regex BAN): the guard compares a secret token a public edge worker must not hold (D34) |
+| `header` (set/append/remove, `+cache_status`, `+cache_key`, `+cache_age`, `+cache_ttl_remaining`, dynamic `{…}` values incl. `{device}` and `{query.NAME}`) | `purge` — **all** forms (single-key + regex BAN): the guard compares a secret token a public edge worker must not hold (D34) |
 | matchers: `path`/`path_regex`/`host`/`host_regex`/`header`/`header_regex`/`method`/`upstream`/`cookie`/`cookie_json`/`header_json`/`set_cookie`/`content_type`/`geo`/`query_present`/`query`/`all`/`classify` | `allow` / `deny` / `block` / `rate_limit` — the **security gate** is SERVER-ONLY (see "What the edge intentionally does NOT do" below) |
 
 Every `purge` is delegated — its guard compares a secret token that must never ship to
@@ -158,6 +158,13 @@ multi-backend site that keys an SSR request differently from a PHP request keys
 **byte-identically** at the edge — the conformance suite proves the two runtimes compute
 the same key (the `+cache_key` debug hash is the assertion vehicle). Earlier edge versions
 delegated a scoped site to the server; that delegation is gone.
+
+When a site is scoped (more than one recipe), the composed key is prefixed with the
+**selected recipe's source-order index** so two different recipes that happen to render
+identical token values still occupy distinct keyspaces (they never share a cached entry).
+A single/default/no-`cache_key` site carries no such prefix, so its key is unchanged. Both
+engines apply the discriminator identically (conformance-proven), and an empty render still
+means "no key" (the request is not cached under a key).
 
 ### Edge device classification (D70)
 
@@ -179,7 +186,11 @@ runtimes stay in lockstep.
 with no servable fresh/grace copy, the edge salvages a past-grace stored copy **only while
 it is within `ttl + grace + max_stale`** — it no longer serves an unboundedly-old copy.
 With no `max_stale` configured, the edge does not serve past `grace` on error at all (it
-returns 502), matching the server's bounded behavior.
+returns 502), matching the server's bounded behavior. Stale-on-error salvage also honors
+the client's `Accept-Encoding`: a stored copy whose `Content-Encoding` (e.g. gzip) the
+requesting client cannot decode is never served stale — the salvage is skipped and the
+normal error chain (negative cache / `on_error` / bare status / 502) applies, exactly as
+the server's own stale path does.
 
 ### Size-bounded `replace` at the edge (D75)
 
@@ -254,6 +265,23 @@ so no shared cache or browser serves one user's redirect target to a different u
 worker reads the IR field `recv.redirect[].noStore` (additive v7 — a stale runtime simply omits
 the header, which is the pre-modifier behavior) and includes it in its redirect `Response`.
 
+### `respond`/`redirect` `{ header … }` block — operator headers on the short-circuit (CAD-3)
+
+A `respond`/`redirect` short-circuits in RECV, **before** the deliver phase, so the site's
+response-side `header` directives never run on those responses. The optional `{ header … }`
+block on the directive itself is how operator headers reach them, and the edge worker applies
+it **byte-identically to the server**: the ops ship in the IR as `recv.respond[].headers` /
+`recv.redirect[].headers` (additive v9 fields — a stale runtime simply omits the operator
+headers, the pre-block behavior; never a wrong status/Location/cache decision) and the worker
+applies them to the short-circuit `Response` **after** the base headers (the synthetic's
+`Content-Type`, resp. `Location` + the `no_store` Cache-Control). Values are **literal**
+(the compiler rejects template values and the cache-state specials before they reach the IR),
+and `Location`/`Content-Length` can never appear in the ops — rejected at compile **and**
+skipped defensively by both runtimes, so a header op can never displace the
+authority-guarded redirect target (the open-redirect defense below stays intact). With the
+block, the worker also pins the synthetic's base `Content-Type` to the server's exact bytes
+(`text/plain; charset=utf-8`). Conformance fixture `80-shortcircuit-headers` pins Go == JS.
+
 ### Redirect open-redirect runtime guard (server + edge)
 
 A `redirect` whose expanded `Location` would place a request-sourced value (a `$N` regex
@@ -285,7 +313,10 @@ added `routeExclusions` — the host+prefix CF route globs for `edge { bypass }`
 class-derived `{classify.NAME}`) reflected in a request-phase header (forwarded to origin)
 so it never forwards a class the cache key does not segment on, deriving the keyed-class
 set per request from the SELECTED cache_key recipe (no static field), and injects the CF
-geo headers only when `usesGeo`); the runtime refuses a version it does not understand.
+geo headers only when `usesGeo`; `recv.respond[].headers` / `recv.redirect[].headers` are
+additive v9 fields (CAD-3, version not bumped — a stale runtime omits the operator headers
+on a short-circuit, which is the pre-block behavior, never a wrong decision)); the runtime
+refuses a version it does not understand.
 
 Top-level shape:
 

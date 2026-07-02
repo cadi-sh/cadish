@@ -72,6 +72,7 @@ for (const file of fixtureFiles) {
       isRange: c.isRange,
       originFailed: c.originFailed,
       salvageable: c.salvageable,
+      salvageEncoding: c.salvageEncoding,
       outageStatus: c.outageStatus,
     };
     let got;
@@ -81,6 +82,24 @@ for (const file of fixtureFiles) {
       console.error(`✗ ${name}[${i}]: interpreter threw: ${e.stack || e.message}`);
       failures++;
       return;
+    }
+    // +cache_age / +cache_ttl_remaining RUNTIME-EMIT probe (CAD-34). The interpreter's
+    // deliver decision only projects the configured header NAME; whether the VALUE is
+    // WRITTEN is decided by the worker's deliver() (entry.js:176/186): emit iff configured
+    // AND opts.storedAt is present AND cacheStatus is HIT/HIT-STALE. The origin-error salvage
+    // path (entry.js deliverSalvage) passes cacheStatus "HIT-STALE" but WITHHOLDS storedAt, so
+    // it omits — a DIFFERENT mechanism than the Go server's HIT-STALE-ERROR status guard
+    // (handler.go:1658). Lower the same decision here so the golden pins Go == JS: it flips —
+    // and this test fails — the instant either runtime starts emitting on the salvage serve.
+    if (c.debugEmitProbe) {
+      const salvage = !!c.originFailed && got.outage && got.outage.kind === "stale";
+      const storedAtPresent = !salvage; // deliverSalvage withholds opts.storedAt
+      const cs = salvage ? "HIT-STALE" : c.cacheStatus || "MISS"; // deliverSalvage passes "HIT-STALE"
+      const emit = storedAtPresent && (cs === "HIT" || cs === "HIT-STALE");
+      got.deliver.debugEmit = {
+        cacheAge: !!got.deliver.cacheAgeHeader && emit,
+        cacheTtlRemaining: !!got.deliver.cacheTtlRemainingHeader && emit,
+      };
     }
     const gotS = stableStringify(got);
     const wantS = stableStringify(expect[i]);

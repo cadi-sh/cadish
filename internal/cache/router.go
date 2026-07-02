@@ -31,7 +31,10 @@ type RouterConfig struct {
 	// that writer overflow (stream-through, no cache) instead of allocating. This caps
 	// concurrent RAM buffering so N simultaneous large writes cannot collectively OOM,
 	// even though each one is individually under RAMMaxObjectBytes. Resolved to a sane
-	// default (RAMMaxBytes) in NewStore when zero.
+	// default (RAMMaxBytes/4) in NewStore when zero, and clamped to <= RAMMaxBytes so an
+	// explicit (or stale) budget can never be looser than the committed tier itself —
+	// which would let transient in-flight buffering roughly double peak RAM and defeat
+	// the OOM guard.
 	RAMInflightBudget int64
 	// TierExtensions is the per-extension default placement from
 	// `cache { tier .ext… -> ram|disk }`: a lower-cased extension (".mp4") maps to
@@ -56,7 +59,7 @@ func DefaultRouterConfig(diskDir string) RouterConfig {
 		DiskDir:              diskDir,
 		SmallObjectThreshold: 2 << 20,                  // 2 MiB
 		RAMMaxObjectBytes:    defaultRAMMaxObjectBytes, // 64 MiB per-object RAM cap (B2)
-		RAMInflightBudget:    44 << 30,                 // total concurrent RAM buffering = tier size (B2)
+		RAMInflightBudget:    (44 << 30) / 4,           // transient RAM buffering budget = tier/4 (B2, M7)
 	}
 }
 
@@ -93,7 +96,17 @@ func NewStore(cfg RouterConfig) (*Store, error) {
 	if cfg.RAMMaxObjectBytes > cfg.RAMMaxBytes {
 		cfg.RAMMaxObjectBytes = cfg.RAMMaxBytes
 	}
+	// Default the in-flight buffering budget to a QUARTER of the tier, not the full tier
+	// (M7): the old full-tier default meant committed objects (up to RAMMaxBytes) plus
+	// concurrent in-flight buffering (another RAMMaxBytes) could momentarily need ~2x the
+	// nominal tier size — a "44 GiB" tier peaking near 88 GiB, OOM-killing a 64 GiB box.
+	// A quarter is ample headroom for concurrent large writes while keeping the transient
+	// peak bounded. An explicit budget still wins; we only clamp it to <= the tier so it
+	// can never reintroduce the looser-than-the-tier hazard.
 	if cfg.RAMInflightBudget <= 0 {
+		cfg.RAMInflightBudget = cfg.RAMMaxBytes / 4
+	}
+	if cfg.RAMInflightBudget > cfg.RAMMaxBytes {
 		cfg.RAMInflightBudget = cfg.RAMMaxBytes
 	}
 

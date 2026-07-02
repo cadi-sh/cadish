@@ -120,6 +120,21 @@ type Manager struct {
 	// upstream at an LB/Cloudflare). The Ingress controller sets it each reconcile via
 	// SetForceRedirectHosts. Nil/empty => no forced hosts. Only consulted when gated.
 	forceRedirect atomic.Pointer[hostMatcher]
+
+	// dnsProvider is the ACME DNS-01 challenge provider (CAD-27), built and VALIDATED
+	// at construction from `tls { … dns_provider cloudflare {$CF_API_TOKEN} }`. It is
+	// the seam a DNS-01 issuer uses to obtain a true `*.example.com` wildcard cert.
+	// nil ⇒ no provider ⇒ HTTP-01 / TLS-ALPN-01 only (the default, unchanged). Building
+	// it here fails `cadish run` fast on a bad provider/missing token rather than
+	// silently never issuing.
+	//
+	// NOTE: the DNS-01 issuance/renewal ENGINE that consumes this provider is not yet
+	// wired — autocert (the current issuer) has no DNS-01 support, so a wildcard site
+	// still uses on-demand per-subdomain issuance today. See docs/tls.md and the CAD-27
+	// design note. The provider seam is in place and validated so the engine drops in
+	// without touching the config surface. The existing HTTP-01/TLS-ALPN-01 path is
+	// untouched.
+	dnsProvider DNSProvider
 }
 
 // DynamicCert is one in-memory BYO/cert-manager keypair (PEM bytes) to serve for a
@@ -225,8 +240,28 @@ func NewManager(sites []SiteConfig, opts Options) (*Manager, error) {
 		}
 		m.acme = newAutocertSource(cacheDir, email, m.hostPolicy, opts.ACMEDirectoryURL, opts.ACMEHTTPClient)
 	}
+	// DNS-01 provider (CAD-27): if any site declares `dns_provider`, build and validate
+	// it now (fail-closed on an unknown provider / empty token). The first declaration
+	// wins — the provider is whole-server, like the ACME account. See Manager.dnsProvider.
+	for _, s := range sites {
+		if s.TLS.DNSProvider == "" {
+			continue
+		}
+		prov, err := newDNSProvider(s.TLS.DNSProvider, s.TLS.DNSProviderToken)
+		if err != nil {
+			return nil, err
+		}
+		m.dnsProvider = prov
+		break
+	}
 	return m, nil
 }
+
+// HasDNSProvider reports whether an ACME DNS-01 challenge provider was configured and
+// validated at construction (CAD-27). Exposed for diagnostics and tests. The DNS-01
+// issuance engine that consumes the provider is not yet wired (see Manager.dnsProvider
+// and docs/tls.md), so today this only reflects that the provider was built successfully.
+func (m *Manager) HasDNSProvider() bool { return m.dnsProvider != nil }
 
 // SetDynamicCerts atomically replaces the BYO / cert-manager keypair set served by
 // SNI (the Ingress controller calls it every reconcile from kubernetes.io/tls
@@ -349,18 +384,22 @@ func (m *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, 
 		return m.acme.GetCertificate(hello)
 	}
 	st := m.state.Load()
+	// Normalize the SNI ONCE for the whole static/dynamic dispatch below (the matcher
+	// and both lookups take the already-normalized form), instead of re-normalizing —
+	// and re-allocating — it in each. The static set is now lock-free (immutable after
+	// build; see staticSource), so the static branch takes zero locks per handshake.
 	name := normalizeHost(hello.ServerName)
-	if st.static.has() && st.staticHosts.matches(name) {
-		if c := st.static.lookup(name); c != nil {
+	if st.static.has() && st.staticHosts.matchesNormalized(name) {
+		if c := st.static.lookupNormalized(name); c != nil {
 			return c, nil
 		}
 	}
 	// BYO / cert-manager certs (Ingress Secrets) — matched strictly by SNI. A
 	// non-matching SNI is NOT served a dynamic cert (no fallback here), so an
 	// unconfigured host cannot coax out a mismatched certificate. The hasDynamic gate
-	// keeps this lock-free (no RLock) when no BYO certs are configured.
+	// keeps this off the dynamic source entirely when no BYO certs are configured.
 	if m.hasDynamic.Load() {
-		if c := m.dynamic.Load().lookup(name); c != nil {
+		if c := m.dynamic.Load().lookupNormalized(name); c != nil {
 			return c, nil
 		}
 	}

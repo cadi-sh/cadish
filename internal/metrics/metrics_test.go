@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -205,6 +206,91 @@ func TestRecordRateLimitRouting(t *testing.T) {
 		t.Errorf("rate-limit counters = throttle %d monitor %d pass %d, want 1/2/1",
 			s.RateLimitThrottle, s.RateLimitMonitor, s.RateLimitPass)
 	}
+}
+
+// TestStripedCounterSumsAllStripes pins the striped-counter invariant Snapshot
+// depends on: add() spreads across stripes but load() sums them exactly, so a run of
+// N adds reads back as N regardless of which P served each add.
+func TestStripedCounterSumsAllStripes(t *testing.T) {
+	var c stripedCounter
+	const n = 100_000
+	for i := 0; i < n; i++ {
+		c.add(1)
+	}
+	if got := c.load(); got != n {
+		t.Fatalf("stripedCounter.load() = %d, want %d", got, n)
+	}
+	c.add(-5)
+	if got := c.load(); got != n-5 {
+		t.Fatalf("after add(-5) load() = %d, want %d", got, n-5)
+	}
+}
+
+// TestStripedCounterConcurrent proves the striped hot counters total correctly under
+// heavy parallelism (run under -race): every increment lands, none is lost to the
+// per-P sharding.
+func TestStripedCounterConcurrent(t *testing.T) {
+	var c stripedCounter
+	var wg sync.WaitGroup
+	const goroutines, each = 16, 10_000
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				c.add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got, want := c.load(), int64(goroutines*each); got != want {
+		t.Fatalf("striped concurrent total = %d, want %d", got, want)
+	}
+}
+
+// BenchmarkMetricsHotPathParallel hammers the real request hot path (IncRequest +
+// RecordCacheStatus + RecordLatency == the ~5 striped RMWs a served request does)
+// from every core at once. Run:
+//
+//	go test ./internal/metrics -run x -bench BenchmarkMetricsHotPathParallel -cpu 1,8,16
+//
+// and watch ns/op stay ~flat as -cpu rises (the striping goal); an unstriped counter
+// climbs steeply because every core fights for one cache line.
+func BenchmarkMetricsHotPathParallel(b *testing.B) {
+	m := New()
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			m.IncRequest()
+			m.RecordCacheStatus("HIT")
+			m.RecordLatency(2 * time.Millisecond)
+		}
+	})
+}
+
+// BenchmarkSharedVsStriped is the before/after evidence for the false-sharing fix, in
+// ONE run: /shared bumps a single process-wide atomic.Int64 (the OLD Metrics field
+// shape) from every core; /striped bumps a stripedCounter (the NEW shape). Under
+// contention (-cpu 8/16) /shared serializes on one cache line while /striped scales.
+//
+//	go test ./internal/metrics -run x -bench BenchmarkSharedVsStriped -cpu 1,8,16
+func BenchmarkSharedVsStriped(b *testing.B) {
+	b.Run("shared", func(b *testing.B) {
+		var shared atomic.Int64
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				shared.Add(1)
+			}
+		})
+	})
+	b.Run("striped", func(b *testing.B) {
+		var c stripedCounter
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				c.add(1)
+			}
+		})
+	})
 }
 
 // TestIncInternalError: the internal-error counter increments independently of

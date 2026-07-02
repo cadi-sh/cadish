@@ -8,6 +8,7 @@ import (
 	"github.com/cadi-sh/cadish/internal/cadishfile"
 	"github.com/cadi-sh/cadish/internal/cluster"
 	"github.com/cadi-sh/cadish/internal/pipeline"
+	"github.com/cadi-sh/cadish/internal/tlsacme"
 )
 
 // ValidateStructure performs the STRUCTURAL build validation that config.Load
@@ -111,8 +112,73 @@ func validateStructure(name, src, baseDir string, resolve func(string) ([]cadish
 		return err
 	}
 
+	// Reproduce loadFromSource's zero-sites rejection (config.go: `len(cfg.Sites)==0 &&
+	// !opts.AllowNoSites`) so `cadish check` exits non-zero on a site-less config exactly
+	// as `cadish run` does — closing the pre-flight-gate drift where a global-only or empty
+	// config passed check (validateStructure looped zero sites and returned nil) yet run
+	// rejected it (F6). This path is the CLI/admin gate ONLY: the ingress and gateway
+	// controllers construct their globals-only base via config.Load with AllowNoSites=true
+	// and never route through validateStructure, so their legitimate no-sites config stays
+	// exempt by construction. The message matches loadFromSource verbatim so check and run
+	// print the identical diagnostic.
+	if len(sites) == 0 {
+		return fmt.Errorf("%s: config defines no sites", name)
+	}
+
 	for _, site := range sites {
 		if err := validateSiteStructure(site, baseDir, resolve, sandbox); err != nil {
+			return err
+		}
+	}
+
+	// Cluster peer-listener reachability (CAD-43): a `cluster { self … }` port that no
+	// listener will serve degrades the cluster to "every node isolated + peer health
+	// flapping" at runtime — the standalone-TLS trap. Reproduce run's server-side check
+	// (server.NewServer → cluster.Config.ValidatePeerReachable) here so `cadish check`
+	// catches it too. `check` has no -addr/-https-addr flags, so it assumes the DEFAULT
+	// data-plane ports (:80/:443); `run` re-validates against the real flags. This is a
+	// whole-config pass (TLS termination is a server-global property that flips whether
+	// :80 is a redirect), so it runs after the per-site loop.
+	if err := validateClusterReachability(sites, resolve); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateClusterReachability is the check-time twin of the server's startup peer-port
+// validation (see cluster.Config.ValidatePeerReachable). It determines TLS termination
+// across all sites, then validates each `cluster { self … }` port against the DEFAULT
+// data-plane ports plus any `cluster { listen … }`. A malformed membership block is left
+// to validateSiteStructure (which reports the positioned parse error first); this pass
+// only runs cluster.Parse to read an already-valid block's self/listen.
+func validateClusterReachability(sites []*cadishfile.Site, resolve func(string) ([]cadishfile.Node, error)) error {
+	// Splice each site (a cluster/tls block may live in an import) so the verdict matches
+	// run's, which builds from the spliced site. A splice error here is already surfaced
+	// by validateSiteStructure, so fall back to the unspliced site rather than duplicating it.
+	spliced := make([]*cadishfile.Site, len(sites))
+	tlsTerminated := false
+	for i, site := range sites {
+		sp, err := pipeline.SpliceImports(site, resolve)
+		if err != nil {
+			spliced[i] = site
+			continue
+		}
+		spliced[i] = sp
+		sc, _ := tlsacme.SiteConfigFromSite(sp)
+		if sc.TLS.Mode == tlsacme.ModeACME || sc.TLS.Mode == tlsacme.ModeStatic {
+			tlsTerminated = true
+		}
+	}
+	for _, site := range spliced {
+		d := findMembershipBlock(site)
+		if d == nil {
+			continue
+		}
+		cfg, err := cluster.Parse(d)
+		if err != nil {
+			continue // already reported by validateSiteStructure
+		}
+		if err := cfg.ValidatePeerReachable(cluster.DefaultDataHTTPPort, cluster.DefaultDataHTTPSPort, tlsTerminated); err != nil {
 			return err
 		}
 	}
@@ -134,12 +200,18 @@ func validateSiteStructure(site *cadishfile.Site, baseDir string, resolve func(s
 	if _, err := pipeline.Compile(spliced); err != nil {
 		return err
 	}
-	if err := validateOriginStructure(spliced); err != nil {
+	// Origin-layer STRUCTURE: lower the site's upstream/cluster/origin directives with
+	// the SAME lowerOne the build path (buildOrigins) runs, but WITHOUT constructing any
+	// origin (openFiles=false ⇒ no ca_file PEM read, no DNS/S3/cfsign/k8s client). This
+	// REPLACES the former validateOriginStructure hand-mirror (CAD-60): a config that
+	// lowers clean here builds clean at run time, by construction, not by hand-kept
+	// parity.
+	if err := lowerOrigins(spliced, false); err != nil {
 		return err
 	}
 
 	// Reproduce run's cluster MEMBERSHIP build so a malformed `cluster { … }` block fails
-	// `check` the way it fails `run` (R08). validateOriginStructure SKIPS the nameless
+	// `check` the way it fails `run` (R08). lowerOrigins SKIPS the nameless
 	// membership block (it is not an lb pool), but config.buildCluster builds it at
 	// config-load via cluster.Parse — which produces every positioned membership error
 	// (region/peers/self/mode/fallback/health/replicas), the exact failures `check` exists
@@ -177,116 +249,6 @@ func validateSiteStructure(site *cadishfile.Site, baseDir string, resolve func(s
 	// (fileExistenceWarnings in internal/check), not a hard build error here.
 	if _, _, _, _, err := buildGeo(spliced, baseDir, false); err != nil {
 		return err
-	}
-	return nil
-}
-
-// validateOriginStructure validates the origin layer of a spliced site WITHOUT
-// constructing any origin (no lb pool, so no DNS resolve; no s3/cfsign/k8s
-// client). It reproduces buildOrigins's structural checks against the same pure
-// parse helpers, so the diagnostics match run's:
-//   - a site with no upstream/cluster pool,
-//   - a duplicate upstream/cluster name,
-//   - an lb pool whose config fails to parse/validate (e.g. a malformed sticky),
-//   - an S3 (`bucket`) upstream missing its `to` endpoint,
-//   - a CloudFront `sign` upstream missing its `to`/`key`,
-//   - an `origin chain` that references an undeclared upstream.
-//
-// It validates STRUCTURE only (no DNS, no S3/cfsign/k8s client, no filesystem): the
-// existence of a referenced signing-key PEM is a deploy precondition surfaced as a
-// warning by check's value pass, not a hard build error.
-func validateOriginStructure(site *cadishfile.Site) error {
-	declared := map[string]bool{}
-	var chainNames []string
-
-	for _, n := range site.Body {
-		d, ok := n.(*cadishfile.Directive)
-		if !ok {
-			continue
-		}
-		switch d.Name {
-		case "upstream", "cluster":
-			// A nameless membership `cluster { peers … }` is not a pool; skip it
-			// exactly as buildOrigins does.
-			if d.Name == "cluster" && cluster.IsMembershipBlock(d) {
-				continue
-			}
-			if len(d.Args) < 1 {
-				return &pipeline.CompileError{Pos: d.Pos, Msg: d.Name + " needs a name"}
-			}
-			name := d.Args[0].Raw
-			if declared[name] {
-				return &pipeline.CompileError{Pos: d.Pos, Msg: "duplicate " + d.Name + " " + quoteName(name)}
-			}
-			declared[name] = true
-
-			// Validate the pool's wiring without building it. S3 (`bucket`) and
-			// CloudFront-signing (`sign`) upstreams are not lb pools — their lb
-			// grammar (sticky/policy/health) does not apply, so skip the lb parse
-			// for them (buildOne dispatches them away before parseLBConfig too). They
-			// have their OWN structural requirements, which run enforces in buildOne/
-			// buildSignedOrigin and we reproduce here so check catches them too.
-			bucket, hasSign := scanUpstreamFlags(d)
-			if bucket != "" {
-				// An S3 upstream needs a `to` endpoint (buildOne).
-				if firstTo(d) == "" {
-					return compileErr(d.Pos, "upstream "+quoteName(name)+" has a bucket but no `to` endpoint")
-				}
-				continue
-			}
-			if hasSign {
-				// A CloudFront-signing upstream needs a `to` backend and a valid
-				// `sign cloudfront <key-pair-id> key <pem>` directive (buildSignedOrigin
-				// → parseSign). parseSign surfaces the missing-key / bad-token STRUCTURAL
-				// errors; the existence of the PEM file is a deploy precondition reported
-				// as a WARNING by check's value pass (not a hard build error here).
-				if firstTo(d) == "" {
-					return compileErr(d.Pos, "upstream "+quoteName(name)+" has no `to` backend")
-				}
-				if _, perr := parseSign(d); perr != nil {
-					return perr
-				}
-				continue
-			}
-			// A trivial single-`to` upstream becomes a plain httporigin at run time
-			// (no lb pool) — but parsing its lb config is still pure and catches a
-			// malformed sticky/policy line on a non-trivial pool. lb.ParseUpstream
-			// already validates structure + values (it calls Config.Validate), the
-			// same parse the runtime pool construction uses, so a config that parses
-			// clean here builds there.
-			if _, perr := parseLBConfig(d); perr != nil {
-				return perr
-			}
-			// host_header / sni / http_reuse are config-layer pool keys that buildOne
-			// validates separately (parseLBConfig strips them), for BOTH trivial and
-			// pooled upstreams — so a malformed `host_header`/`sni`/`http_reuse` would
-			// pass check but fail run. Reuse the SAME parsers here to close that gap.
-			if _, perr := parseHostHeader(d); perr != nil {
-				return perr
-			}
-			// openFiles=false: validate the transport STRUCTURE only — never read the
-			// `ca_file` PEM from disk on the validate/sandbox path (no host-file read
-			// oracle, and `cadish check` stays portable; a missing CA is a deploy-time
-			// WARNING via fileExistenceWarnings, mirroring geo/cert/key/sign-PEM).
-			if _, perr := parseTransportPolicy(d, false); perr != nil {
-				return perr
-			}
-		case "origin":
-			names, perr := parseOriginChain(d)
-			if perr != nil {
-				return perr
-			}
-			chainNames = names
-		}
-	}
-
-	if len(declared) == 0 {
-		return &pipeline.CompileError{Pos: site.Pos, Msg: fmt.Sprintf("site %q has no `upstream` to fetch from", firstAddr(site))}
-	}
-	for _, name := range chainNames {
-		if !declared[name] {
-			return &pipeline.CompileError{Pos: site.Pos, Msg: fmt.Sprintf("origin chain references undeclared upstream %q", name)}
-		}
 	}
 	return nil
 }

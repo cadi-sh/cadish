@@ -1,7 +1,5 @@
 package cache
 
-import "hash/fnv"
-
 // defaultShards is how many independent lock domains each tier is split into when its
 // budget is large enough to give every shard a meaningful slice. The performance
 // problem this addresses is that BOTH tiers serialized every read on one global mutex
@@ -64,10 +62,18 @@ func shardCount(maxBytes int64) int {
 // count (from shardCount), so the same key can map to different shards in tiers of
 // different sizes — fine, because a shard is only ever consulted within its own tier.
 func shardIndex(key string, n int) int {
-	h := fnv.New32a()
-	// Hash.Write on the standard fnv hasher never returns an error.
-	_, _ = h.Write([]byte(key))
-	return int(h.Sum32() % uint32(n))
+	// Inline FNV-1a over the key's bytes: identical to hash/fnv's New32a but with no
+	// boxed hasher and no []byte(key) copy, so the hot lookup path allocates nothing.
+	const (
+		offset = 2166136261
+		prime  = 16777619
+	)
+	h := uint32(offset)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime
+	}
+	return int(h % uint32(n))
 }
 
 // shardCaps splits a tier-global byte budget into n per-shard caps whose SUM is exactly

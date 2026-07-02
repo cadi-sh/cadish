@@ -125,6 +125,16 @@ func Run(args []string) int {
 		fmt.Fprintf(os.Stderr, "cadish run: %v\n", err)
 		return 1
 	}
+	// LOUD-ON-SILENT-DEGRADATION: warn on every top-level directive in the leading
+	// global-options block that no consumer reads — dead config that loaded clean but
+	// never applies (the CAD-62 trap: a global `trust_proxy` that silently did nothing
+	// behind Cloudflare). These come from cadishfile.UnconsumedGlobalDirectives, the
+	// SAME detector `cadish check` uses, so check and run agree. Observability only —
+	// the config still loads (mirrors the AdminExposureWarning surface below).
+	for _, w := range cfg.GlobalDirectiveWarnings {
+		log.Warn("cadish config: unconsumed global-block directive", "warning", w)
+	}
+
 	// `access_log off` is honoured from either the Cadishfile global option or the
 	// -access-log off flag (the flag OR's with the config).
 	accessLogOff = accessLogOff || cfg.AccessLogOff

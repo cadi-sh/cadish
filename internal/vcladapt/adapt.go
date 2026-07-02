@@ -45,6 +45,10 @@ type builder struct {
 }
 
 func (b *builder) todo(reason, snippet string) {
+	// Flatten any VCL-derived newline (a multi-line long string echoed into the snippet)
+	// so it can't split the one-line comment and leak its tail as stray directives.
+	reason = collapseLines(reason)
+	snippet = collapseLines(snippet)
 	if snippet != "" {
 		b.todos = append(b.todos, fmt.Sprintf("# TODO(adapt): %s\n#   %s", reason, snippet))
 	} else {
@@ -93,32 +97,59 @@ func (b *builder) backend(be *backend) {
 		b.todo("backend "+be.name+" has no .host — fill in `to`", "")
 		return
 	}
-	var sb strings.Builder
-	note := ""
-	if templated(be.host) || templated(be.port) {
-		note = "    # TODO(adapt): templated host/port — substitute a real value\n"
+	tmpl := templated(be.host) || templated(be.port)
+	if !tmpl && (!bareSafe(be.host) || (be.port != "" && !bareSafe(be.port))) {
+		// A .host/.port carrying whitespace or a Cadishfile-structural byte can't be
+		// emitted as a bare `to` target without breaking the block (e.g. `to http://h}`
+		// closes the site). It isn't a real literal address anyway — flag it for a human.
+		b.todo("backend "+be.name+" .host/.port isn't a plain literal address — set `to` by hand", ".host = "+quote(be.host))
+		return
 	}
-	port := be.port
 	to := "http://" + be.host
-	if port != "" {
-		to += ":" + port
+	if be.port != "" {
+		to += ":" + be.port
 	}
-	fmt.Fprintf(&sb, "upstream %s {\n%s    to %s\n", sanitizeName(be.name), note, to)
+	if tmpl && hasEnvPlaceholder(to) {
+		// A templated host that ALSO carries an env span `{$…}` would, if emitted as a quoted
+		// `to`, expand against the process environment at load time (config runs SubstituteEnv
+		// over quoted literals) — a secret-exfil vector, and the value is a placeholder for a
+		// human to replace anyway. Flag the whole backend rather than emit a live `to`.
+		b.todo("backend "+be.name+" .host/.port is templated AND carries an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set `to` by hand", ".host = "+quote(be.host))
+		return
+	}
+	var sb strings.Builder
+	if tmpl {
+		// A templated host/port (`{{...}}`) is for a human to substitute. The heuristic
+		// also fires on stray/unbalanced braces, so emit the target QUOTED: it always
+		// parses and the note flags it for replacement.
+		fmt.Fprintf(&sb, "upstream %s {\n    # TODO(adapt): templated host/port — substitute a real value\n    to %s\n", sanitizeName(be.name), quote(to))
+	} else {
+		fmt.Fprintf(&sb, "upstream %s {\n    to %s\n", sanitizeName(be.name), to)
+	}
 	if be.probe != nil {
 		method := orDefault(be.probe.method, "GET")
 		url := orDefault(be.probe.url, "/")
 		expect := orDefault(be.probe.expect, "200")
-		line := fmt.Sprintf("    health %s %s expect %s", method, url, expect)
-		if be.probe.interval != "" {
-			line += " interval " + be.probe.interval
+		// Every health field is emitted as a bare token; if any carries whitespace or a
+		// structural byte, skip the probe rather than emit a line that breaks the block.
+		if bareSafe(method) && bareSafe(url) && bareSafe(expect) &&
+			(be.probe.interval == "" || bareSafe(be.probe.interval)) &&
+			(be.probe.window == "" || bareSafe(be.probe.window)) &&
+			(be.probe.threshold == "" || bareSafe(be.probe.threshold)) {
+			line := fmt.Sprintf("    health %s %s expect %s", method, url, expect)
+			if be.probe.interval != "" {
+				line += " interval " + be.probe.interval
+			}
+			if be.probe.window != "" {
+				line += " window " + be.probe.window
+			}
+			if be.probe.threshold != "" {
+				line += " threshold " + be.probe.threshold
+			}
+			sb.WriteString(line + "\n")
+		} else {
+			sb.WriteString("    # TODO(adapt): health probe fields aren't plain literals — set `health` by hand\n")
 		}
-		if be.probe.window != "" {
-			line += " window " + be.probe.window
-		}
-		if be.probe.threshold != "" {
-			line += " threshold " + be.probe.threshold
-		}
-		sb.WriteString(line + "\n")
 	}
 	sb.WriteString("}")
 	b.upstreams = append(b.upstreams, sb.String())
@@ -169,7 +200,10 @@ func (b *builder) recvPass(cond []token, s stmt) {
 			continue
 		}
 		mappedAny = true
-		if !looksRegexy(u) && strings.HasPrefix(u, "/") {
+		// The glob is emitted as an unquoted `@nocache path` token; a value carrying
+		// whitespace or a structural byte (bareSafe==false) would break the matcher, so
+		// fall through to the quoted `pass path_regex` branch below, which is escape-safe.
+		if !looksRegexy(u) && strings.HasPrefix(u, "/") && bareSafe(pathGlob(u)) {
 			b.nocacheGlobs = append(b.nocacheGlobs, pathGlob(u))
 			b.mapped++
 			continue
@@ -178,6 +212,12 @@ func (b *builder) recvPass(cond []token, s stmt) {
 		// output `cadish check` rejects (or a different meaning). Flag it, don't emit it.
 		if reason, bad := re2Reject(u); bad {
 			b.todo("vcl_recv return(pass) regex isn't valid RE2 (cadish uses RE2, not PCRE): "+reason+" — rewrite the pattern for RE2 by hand", "req.url ~ "+quote(u))
+			continue
+		}
+		if hasEnvPlaceholder(u) {
+			// A `{$…}` span in the quoted path_regex would expand to a process-environment
+			// secret at load time — flag it rather than emit the live literal.
+			b.todo("vcl_recv return(pass) regex contains an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the pattern by hand", "req.url ~ "+quote(u))
 			continue
 		}
 		b.passInline = append(b.passInline, "pass path_regex "+quote(u)+
@@ -222,8 +262,16 @@ func (b *builder) recvSynth(cond []token, body []stmt, s stmt) {
 		return
 	}
 	path := firstMatch(cond, "req.url")
-	if path == "" || looksRegexy(path) {
+	if path == "" || looksRegexy(path) || !bareSafe(path) {
+		// bareSafe: the path is emitted as an unquoted `respond` argument; a value with
+		// whitespace or a structural byte would split into stray tokens/directives.
 		b.todo("vcl_recv synth not guarded by a literal path", snippet(s))
+		return
+	}
+	if hasEnvPlaceholder(msg) {
+		// The synth body is emitted as a quoted `respond` argument; a `{$…}` span would
+		// expand to a process-environment secret at load time. Flag it, don't emit it live.
+		b.todo("vcl_recv synth message contains an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the respond body by hand", snippet(s))
 		return
 	}
 	b.responds = append(b.responds, fmt.Sprintf("respond %s %d %s", path, status, quote(msg)))
@@ -254,6 +302,12 @@ func (b *builder) recvRoute(cond []token, upstream string, s stmt) {
 			b.todo("vcl_recv routes by a host regex that isn't valid RE2 (cadish uses RE2, not PCRE): "+reason+" — rewrite for RE2 by hand", "req.http.host ~ "+quote(host))
 			continue
 		}
+		if hasEnvPlaceholder(host) {
+			// A `{$…}` span in the quoted host_regex would expand to a process-environment
+			// secret at load time — flag it rather than emit the live matcher.
+			b.todo("vcl_recv routes by a host regex containing an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the pattern by hand", "req.http.host ~ "+quote(host))
+			continue
+		}
 		b.hostCounter++
 		name := fmt.Sprintf("host%d", b.hostCounter)
 		b.matchers = append(b.matchers, fmt.Sprintf("@%s host_regex %s", name, quote(host)))
@@ -270,6 +324,13 @@ func (b *builder) recvSimple(s stmt) {
 	if name, val, ok := setHeader(s.simple, "req.http"); ok {
 		if val == "" || hasCall(s.simple) {
 			b.todo("vcl_recv sets a request header with a function/expression", snippet(s))
+			return
+		}
+		if hasEnvPlaceholder(val) {
+			// A quoted `{$…}` span would expand against the process environment when the
+			// skeleton is loaded (config runs SubstituteEnv over quoted literals too) — a
+			// secret-exfil vector. Flag it instead of emitting the live literal.
+			b.todo("vcl_recv sets a request header to a value containing an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the header value by hand", snippet(s))
 			return
 		}
 		b.reqHeaders = append(b.reqHeaders, fmt.Sprintf("header %s %s", name, quote(val)))
@@ -303,6 +364,12 @@ func (b *builder) backendResponse(stmts []stmt) {
 			continue
 		}
 		if name, val, ok := setHeader(s.simple, "beresp.http"); ok && val != "" && !hasCall(s.simple) {
+			if hasEnvPlaceholder(val) {
+				// A quoted `{$…}` span would expand to a process-environment secret at load
+				// time — flag it rather than emit the live response-header literal.
+				b.todo("vcl_backend_response sets a response header to a value containing an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the header value by hand", snippet(s))
+				continue
+			}
 			b.respHeaders = append(b.respHeaders, fmt.Sprintf("header %s %s", name, quote(val)))
 			b.mapped++
 			continue
@@ -427,6 +494,12 @@ func (b *builder) deliver(stmts []stmt) {
 			continue
 		}
 		if name, val, ok := setHeader(s.simple, "resp.http"); ok && val != "" && !hasCall(s.simple) {
+			if hasEnvPlaceholder(val) {
+				// A quoted `{$…}` span would expand to a process-environment secret at load
+				// time — flag it rather than emit the live response-header literal.
+				b.todo("vcl_deliver sets a response header to a value containing an env placeholder `{$…}` cadish would expand against the process environment at load time (secret exfiltration) — set the header value by hand", snippet(s))
+				continue
+			}
 			b.respHeaders = append(b.respHeaders, fmt.Sprintf("header %s %s", name, quote(val)))
 			b.mapped++
 			continue
@@ -446,7 +519,7 @@ func (b *builder) deliver(stmts []stmt) {
 func (b *builder) render(filename string) *Result {
 	b.TODOsort()
 	var out strings.Builder
-	fmt.Fprintf(&out, "# Generated by `cadish adapt` from %s — a best-effort skeleton.\n", filename)
+	fmt.Fprintf(&out, "# Generated by `cadish adapt` from %s — a best-effort skeleton.\n", collapseLines(filename))
 	fmt.Fprintf(&out, "# %d idiom(s) mapped, %d need review (search for TODO(adapt)).\n", b.mapped, len(b.todos))
 	out.WriteString("# Review every TODO, set the real site host(s), and run `cadish check`.\n\n")
 
@@ -507,7 +580,9 @@ func (b *builder) render(filename string) *Result {
 	}
 	out.WriteString("}\n")
 
-	return &Result{Cadishfile: out.String(), Mapped: b.mapped, TODOs: len(b.todos)}
+	// Strip any control chars VCL smuggled through into quoted values or TODO snippets;
+	// cadishfile rejects them everywhere, so leaving one would make the skeleton unparseable.
+	return &Result{Cadishfile: stripDisallowedControl(out.String()), Mapped: b.mapped, TODOs: len(b.todos)}
 }
 
 func (b *builder) TODOsort() { sort.Stable(sort.StringSlice(b.todos)) }

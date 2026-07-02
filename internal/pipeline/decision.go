@@ -60,9 +60,17 @@ type RewriteDecision struct {
 }
 
 // Synthetic is a canned response produced by a `respond` directive.
+//
+// Headers carries the directive's optional `{ header … }` block (CAD-3): literal
+// operator ops (set/append/remove) the server applies to the synthetic response
+// AFTER its base Content-Type/Content-Length — a respond short-circuits before the
+// deliver phase, so this is the only way operator headers reach it. An op may
+// override the default Content-Type; Content-Length is protected (compile-rejected
+// and runtime-skipped). nil when the directive had no block.
 type Synthetic struct {
-	Status int
-	Body   string
+	Status  int
+	Body    string
+	Headers []HeaderOp
 }
 
 // OnError is the resolved origin-error-phase synthetic produced by a matching
@@ -87,10 +95,17 @@ type OnError struct {
 // NoStore, when true, means the directive carried a trailing `no_store` modifier:
 // the server attaches Cache-Control: no-store, no-cache, must-revalidate, private
 // so no intermediary or browser caches the (typically personalized) redirect.
+//
+// Headers carries the directive's optional `{ header … }` block (CAD-3): literal
+// operator ops applied AFTER Location and the no_store Cache-Control (so an
+// explicit op in the operator's own block may refine Cache-Control). Ops can never
+// touch Location — compile-rejected AND runtime-skipped — so the open-redirect
+// authority guard on the TARGET stays authoritative. nil when absent.
 type Redirect struct {
 	Status   int
 	Location string
 	NoStore  bool
+	Headers  []HeaderOp
 }
 
 // PurgeDecision describes a matched `purge` request. The guard condition (e.g. a
@@ -235,6 +250,14 @@ type DeliverDecision struct {
 	// index storedAt timestamp — so the server and edge worker materialize it
 	// separately on HIT/HIT-STALE, and OMIT it on MISS/bypass.
 	CacheAgeHeader string
+	// CacheTTLRemainingHeader is the header name a `header +cache_ttl_remaining`
+	// directive targets (e.g. "X-TTL"), or "" if none. Like CacheAgeHeader the value
+	// (remaining fresh TTL in whole seconds — freshUntil − now, floored at 0) is NOT in
+	// this decision — it is derived from the freshness index (storedAt + assigned TTL) —
+	// so the server and edge worker materialize it separately on HIT/HIT-STALE (a
+	// stale-in-grace HIT reports 0), and OMIT it on MISS/bypass. The Varnish X-TTL
+	// complement to CacheAgeHeader's X-Age.
+	CacheTTLRemainingHeader string
 	// Transforms are ordered literal body substitutions (`replace OLD NEW`) whose
 	// scope matched this response. The server applies them POST-cache, on delivery,
 	// to a size-bounded body — the cache always stores the canonical origin body,

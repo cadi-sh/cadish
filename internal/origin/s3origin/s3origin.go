@@ -26,6 +26,7 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithy "github.com/aws/smithy-go"
 
 	"github.com/cadi-sh/cadish/internal/origin"
 )
@@ -134,10 +135,17 @@ func (o *Origin) Fetch(ctx context.Context, in *origin.Request) (*origin.Respons
 	}
 	// in.RawQuery is intentionally ignored: an S3 object's identity is its key, which
 	// has no query component (unlike an HTTP origin, where the query selects content).
-	in.Key = strings.TrimPrefix(in.Key, "/")
+	//
+	// Strip the leading slash into a LOCAL variable rather than mutating in.Key: a
+	// `chain` reuses the SAME *origin.Request across every origin it tries, so
+	// writing back to in.Key would leak this origin's normalization into whatever
+	// origin runs next in the chain (shared-state mutation). Benign today — the strip
+	// is idempotent and httporigin re-strips — but a latent cross-origin coupling, so
+	// keep in untouched and derive the S3 key here.
+	key := strings.TrimPrefix(in.Key, "/")
 	gi := &s3.GetObjectInput{
 		Bucket: aws.String(o.bucket),
-		Key:    aws.String(in.Key),
+		Key:    aws.String(key),
 	}
 	if r := in.RangeHeader(); r != "" {
 		gi.Range = aws.String(r)
@@ -207,9 +215,17 @@ func httpStatus(err error) (int, bool) {
 	return 0, false
 }
 
-// isNotFound reports whether err is an S3 NoSuchKey / 404 / NotFound. We check the
-// structured response status first, then fall back to message matching for smithy
-// NoSuchKey errors from S3-compatible stores that don't surface a clean 404.
+// isNotFound reports whether err is an S3 NoSuchKey / 404 / NotFound. It classifies
+// on STRUCTURED signals only — never on a substring of the rendered error string —
+// so an unrelated error whose message merely happens to mention a token like
+// "NoSuchKey" (e.g. a 5xx InternalError whose body references a key, or a wrapped
+// error naming one) is NOT misclassified as a 404 (wrong chain fall-through / wrong
+// negative-cache). Two authoritative signals:
+//
+//   - the HTTP status is exactly 404 (the SDK's ResponseError carries it); or
+//   - the S3 error CODE — the parsed <Code> element surfaced through smithy's
+//     APIError — is exactly "NoSuchKey"/"NotFound" (covers S3-compatible stores
+//     that return the code with a non-404 status).
 func isNotFound(err error) bool {
 	if err == nil {
 		return false
@@ -217,8 +233,12 @@ func isNotFound(err error) bool {
 	if st, ok := httpStatus(err); ok && st == http.StatusNotFound {
 		return true
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "NoSuchKey") ||
-		strings.Contains(msg, "NotFound") ||
-		strings.Contains(msg, "status code: 404")
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return true
+		}
+	}
+	return false
 }

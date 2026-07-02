@@ -62,16 +62,23 @@ func (s *shard) evictOldestLocked(target int) {
 	if len(s.buckets) <= target {
 		return
 	}
-	times := make([]time.Time, 0, len(s.buckets))
-	for _, b := range s.buckets {
-		times = append(times, b.lastSeen)
+	// Sort the KEYS by lastSeen (oldest first) and evict exactly len-target of them,
+	// so the ceiling is enforced by COUNT rather than by a timestamp cutoff. A
+	// cutoff comparison (delete only buckets strictly Before the target-th time)
+	// makes no progress when the oldest buckets tie at that timestamp — which is
+	// exactly what a coarse or frozen clock produces (all lastSeen equal), leaving
+	// the shard unbounded. Evicting by count always removes the surplus regardless
+	// of clock resolution; ties are broken arbitrarily (all such buckets are
+	// equally idle, so any is a safe victim).
+	keys := make([]string, 0, len(s.buckets))
+	for k := range s.buckets {
+		keys = append(keys, k)
 	}
-	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
-	cutoff := times[len(times)-target] // keep the `target` most-recently-seen
-	for k, b := range s.buckets {
-		if b.lastSeen.Before(cutoff) {
-			delete(s.buckets, k)
-		}
+	sort.Slice(keys, func(i, j int) bool {
+		return s.buckets[keys[i]].lastSeen.Before(s.buckets[keys[j]].lastSeen)
+	})
+	for _, k := range keys[:len(keys)-target] {
+		delete(s.buckets, k)
 	}
 }
 

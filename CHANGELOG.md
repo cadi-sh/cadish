@@ -4,6 +4,248 @@ All notable changes to cadish are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and cadish follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] — 2026-07-02
+
+### Added
+- **`respond`/`redirect` now accept a `{ header … }` block.** Operator header ops
+  (`set`/`append`/`remove`, literal values) run on the short-circuit response — e.g.
+  attaching `Cache-Control: no-store` to a personalized redirect. `Location` and
+  `Content-Length` are rejected (compile-time) and skipped at runtime in both the server
+  and the edge worker, so the open-redirect authority guard is untouched. Projected to
+  the edge (conformance-proven Go↔JS identical); the IR contract stays additive.
+- **`header +cache_ttl_remaining NAME` delivery token** (Varnish `X-TTL` parity),
+  complementing `+cache_age` (`X-Age`): whole-second remaining fresh TTL, floored at 0,
+  emitted only on a cache HIT/HIT-STALE and omitted on MISS/pass/salvage. Available on
+  both the server and the edge.
+- **`check`: `zero-disk-tier` warning** when a `storage … -> disk` / `tier … -> disk`
+  rule routes objects to a disk tier whose budget is 0 (so they silently fall back to
+  RAM and anything over the per-object RAM cap is never cached). Fires only on that
+  combination, not on a zero disk budget alone.
+- **`check`: new configuration-trap warnings** (all also error under `-strict`):
+  an **unconsumed directive in the leading global `{ … }` block** — one no consumer
+  reads, so it is silently dead at runtime (e.g. a site-level `trust_proxy` placed
+  globally); a **`cluster` peer/self address a listener won't open**, or a peer/self IP
+  **not covered by any site's `trust_proxy`** (the hop loop-guard won't survive into the
+  handler); and a **`health` probe against an IP-literal backend with no `Host` source**
+  (no `host` token, `host_header`, or `sni`), which a name-based-vhost origin answers with
+  502/421 so the backend never comes up.
+- **`tls { … dns_provider cloudflare {$CF_API_TOKEN} }` — ACME DNS-01 provider
+  configuration surface** (toward wildcard issuance), with a stdlib-only Cloudflare v4
+  provider (present/cleanup of the `_acme-challenge` TXT record) and fail-closed
+  validation: an unknown provider or a missing/whitespace-only token is an error at both
+  `cadish check` and `cadish run`. **Status: configuration + provider seam only — the
+  DNS-01 issuance/renewal engine is not yet wired**, so declaring `dns_provider` does
+  **not** yet issue wildcard certificates (the built-in ACME client has no DNS-01 path).
+  This is the vertical-slice foundation, not working wildcards; do not rely on it to
+  obtain a `*.` certificate yet.
+- **Clustering gained three membership knobs.** `cluster { listen <ip:port> }` opens a
+  dedicated plain-HTTP peer listener so peers can reach a node that terminates TLS on the
+  data plane (the standalone-TLS topology, where :80 redirects and :443 fails cert-vs-IP);
+  `cluster { peer_store local|none }` controls read-through local replication (`none`
+  stops teeing a peer-fetched object into the local tier); and `health … host <name>`
+  sets the probe's `Host`/SNI (with a `host_header`/`sni` defaulting chain) so a probe
+  against an IP still presents the right virtual host.
+
+### Changed
+- **Stricter single-backend `upstream` validation.** `cadish run` now rejects unknown or
+  typo'd inner keys in a single-backend `upstream { … }` block that v0.2.2 silently
+  ignored, closing a check↔run gap — a config that booted with such a typo (the intended
+  setting quietly inert) now fails fast at load with a positioned error.
+- **RAM in-flight budget default is now a quarter of the RAM tier** (was: the full tier).
+  This bounds peak RSS under write-heavy bursts (previously up to ~2× the tier while many
+  large objects were being assembled in flight). An explicit configured budget still wins.
+- **On-disk cache layout v2.** Blobs now fan out into 2-level subdirectories and the index
+  is written as per-shard files (instead of one flat blob directory and a single
+  `index.json`). The first boot after upgrade runs a one-time, idempotent, resumable
+  migration that relocates existing blobs in place with no cache loss; the boot cost is
+  O(objects) once, then O(1) on later boots. **Downgrade note:** an older binary will not
+  read the v2 layout, so downgrading effectively starts from a cold cache.
+- **`respond` / `on_error` status codes are now range-validated at compile time.** A
+  `respond`/`respond on_error` status outside the valid HTTP range `100–599` (e.g.
+  `respond /x 70000`, `respond /x 42`, `on_error 999 …`) was previously accepted at
+  compile and only blew up at serve time — `WriteHeader` panicked on the bad code and the
+  request guard recovered it into a silent, wrong `200`. Such a code is now a positioned
+  compile error at both `cadish check` and `cadish run` (mirroring `redirect`'s existing
+  code validation). **Minor behavior change:** a config that previously *loaded* with an
+  out-of-range respond status now fails fast; in-range codes are unaffected.
+
+### Fixed
+- **Edge: the request path is now normalized identically to the server (path-ACL +
+  cache-key parity).** The edge worker decided and keyed on the RAW `url.pathname`, while
+  the Go server runs `normalizePath` (ASCII-control strip + `path.Clean` + trailing-slash
+  rule) before matching. So `//admin/secret`, `/a//b`, `/a//`, and control-byte paths
+  diverged between the two tiers — a path-ACL bypass and a cache-key split-brain. The
+  normalization now lives in one shared place (`pipeline.NormalizePath`) and is ported
+  byte-for-byte into the edge, guarded by the cross-runtime conformance suite.
+- **Malformed `%XX` query pairs are kept in the cache key, not dropped.** A query pair
+  whose percent-escape failed to unescape was silently dropped from the parsed query (and
+  thus the key), while the origin still received it verbatim in `RawQuery` and the edge's
+  `URLSearchParams` still kept the literal — a parameter-cloaking cache-poisoning vector
+  and a Go↔edge key divergence. The pair is now kept using its raw literal (matching
+  `URLSearchParams`), so the key covers exactly what is forwarded to origin.
+- **Edge: a case-insensitive regex with non-ASCII bytes is delegated to the server
+  instead of under-matching.** RE2 `(?i)` case-folds the full Unicode range, but the JS
+  `i` flag (without `u`) folds only ASCII — so a `(?i)` gate containing a non-ASCII byte
+  matched on the server but silently missed at the edge. Such a pattern is now marked
+  untranslatable and delegated to the server's RE2 engine; ASCII-only `(?i)` stays
+  edge-native (it folds identically).
+- **k8s: a multi-port Service referenced by port NUMBER now resolves to the right
+  endpoint (target) port.** EndpointSlices key their ports by the Service port NAME, so
+  a Gateway/Ingress backend (or `k8s://` upstream) pointing at a multi-port Service by
+  number could not be disambiguated from the slices alone — cadish fell back to dialing
+  pods on the virtual Service port and 502'd. A Service informer now translates the
+  number to the port's name from the Service spec (single-port behavior unchanged).
+  When several spec ports share a number across protocols (e.g. `53/UDP` + `53/TCP`),
+  the TCP entry wins — cadish only dials TCP.
+- **Edge: stale/error-salvage no longer serves a stored `Content-Encoding` the client
+  cannot decode.** The edge HIT path already refused a non-acceptable stored coding, but
+  the stale-on-error and origin-5xx salvage paths did not — an origin-down client could
+  receive an undecodable body. The guard now lives in the edge cache read layer, so every
+  serve path enforces it, matching the server. Also fixes Accept-Encoding `q=0` parsing
+  (an explicit refusal with a trailing accept-ext param was misread as acceptance) and
+  multi-line `Accept-Encoding` handling, in the server, the edge, and the conformance
+  reference alike.
+- **HIT `Age` now folds in the object's origin-reported initial age (RFC 9111 §4.2.3).**
+  `serveFromCache` started the emitted `Age` from zero (now − storedAt), discarding any
+  `Age` the origin sent when the object was fetched. In cache-tiering topologies (edge →
+  cadish, cluster peers, an upstream CDN) this understated the delivered `Age`, letting a
+  downstream shared cache retain the object past its true combined age. This corrects the
+  emitted signal only — cadish's own freshness decision was already correct.
+- **S3 origin: precise not-found classification, and no shared-request mutation.** The S3
+  origin classified 404s by substring-matching the rendered error string
+  (`NoSuchKey`/`NotFound`), so an unrelated error whose body referenced a key could be
+  misread as a 404 and wrongly fall an `origin chain` through / negative-cache. It now
+  classifies on structured signals only (HTTP 404, or the S3 error CODE). The fetch also
+  no longer mutates the shared origin request, and a peer-miss response body is drained so
+  the connection can be reused.
+- **`cadish check` catches a whitespace-only DNS-provider token (check↔run parity).**
+  `check` tested the token for emptiness while the runtime trims whitespace first, so a
+  token that expanded to whitespace passed `check` but made `cadish run` refuse to start.
+  `check` now trims too.
+- **Disk cache: serialized per-shard index writes fix a `writeIndex` data race.** The
+  always-running background flusher and a synchronous flush from `Reset()`/`Close()` both
+  wrote a shard's index file through a fixed temp path with no mutex, so two concurrent
+  writes could interleave into a corrupt temp file and both rename it — a reader could then
+  observe a torn index (that shard loaded as empty → a partly cold restart). Per-shard
+  index writes are now serialized.
+- **Background revalidation no longer crashes the process on a panic.** The detached
+  stale-while-revalidate goroutine ran without the `recover()` that wraps the foreground
+  request path, so a panic reachable during revalidation (contained as a 500 in the
+  foreground) propagated to the top of the goroutine and killed the whole process,
+  dropping every live connection. The goroutine body now recovers identically (counted +
+  logged) and the concurrency-slot / inflight-key cleanups still run.
+- **`rate_limit`: the per-shard bucket cap now holds under a coarse or frozen clock.**
+  Eviction deleted only buckets strictly older than a cutoff, so when the oldest buckets
+  tied at that timestamp nothing was evicted and the per-shard ceiling was not enforced —
+  unbounded growth under a high-cardinality key flood. Eviction is now by count, so the
+  cap always holds regardless of clock resolution.
+- **Clustering: a `dns://`/`k8s://` `self` is now rejected at parse time (fail-closed).**
+  Such a `self` resolves to concrete ring endpoints while `self` stays the unresolved
+  scheme/host, so `IsSelf`/`OwnsKey` never matched and the node self-proxied every key it
+  owned (correct but silently degraded). cadish now fails closed at parse time with a
+  clear message rather than running the degraded config (a static `self` is required).
+- **Gateway API: a rule with zero backends now surfaces an observable HTTPRoute status
+  reason** ("contributed no backend") instead of being silently skipped; it is not an
+  error and does not block sibling rules. Also corrected inaccurate source comments that
+  claimed `RequestHeaderModifier`/`RequestRedirect` filters were supported — they are not
+  yet implemented (tracked in CAD-12); the published Gateway API docs were already accurate.
+- **Load balancer: round-robin index computed in unsigned space (32-bit panic fix).** The
+  round-robin cursor was narrowed to `int` before the modulo, so on a 32-bit build the
+  cursor could eventually go negative and produce an out-of-range index panic after ~2.1B
+  picks. The modulo is now taken in unsigned space. Not reachable on the shipped 64-bit
+  targets, but relevant for a 32-bit `go install`.
+- **`cadish check` now rejects a site-less config, matching `cadish run`.** A config that
+  defined zero sites (a global-only block, or an empty file) passed `check` with exit 0 but
+  was rejected by `run` with `config defines no sites` — a pre-flight-gate divergence (a
+  clean `check` no longer guarantees `run` starts). `check` (and the admin `/api/validate`
+  sandbox) now emit the same positioned error. The ingress/gateway controllers, which
+  legitimately boot a globals-only base (sites arrive via reconcile), are unaffected — they
+  load with `AllowNoSites` and never route through this gate.
+- **Panic isolation for detached background goroutines (whole-process crash-safety).** Only
+  the request path and background revalidation recovered panics; every *other* detached
+  goroutine — the lb health/resolve/probe loops, the ingress & gateway reconcile loops and
+  status writers, the access-socket `cadish logs` streamers, and the reload/drain teardown
+  timers — crashed the **whole** co-located process on an unrecovered panic (killing every
+  live connection, not just the failing task). A shared `safe.Go`/`safe.Recover` helper now
+  contains such a panic (recover + count + log with the goroutine name and stack) without
+  re-panicking, mirroring the existing background-revalidation guard. The reconcile loops
+  additionally count a recovered panic as a failed reconcile so the safety-net backoff
+  still applies.
+
+### Security
+- **Scoped `cache_key` recipes no longer collide across scopes.** The key was the selected
+  recipe's rendered tokens with NO per-recipe discriminator, so two DIFFERENT scoped
+  recipes that happened to render identical values (`cache_key @a host path` and
+  `cache_key @b host path`) shared one keyspace — a cross-scope serve / cache-poisoning
+  vector. The composed key is now prefixed with the selected recipe's source-order index
+  when the site is scoped (>1 recipe); an unscoped/default/no-`cache_key` site is
+  unchanged, and an empty render still means "no key". Applied identically in the Go
+  engine and the edge, guarded by conformance.
+- **Purge-guard secrets no longer leak into the public edge IR.** The IR redaction that
+  strips a `purge when …` auth token cleared only header/cookie *values* — a
+  `purge when header_regex X-Purge-Token ^SECRET$` guard shipped the token verbatim in the
+  matcher's regex field to the public worker bundle, and because the matcher was flagged
+  redacted the `-strict` exposure scan skipped it. Redaction now clears every
+  literal-bearing field (regex, patterns, values, cookie names, geo/query/classify
+  literals), and the env-secret exposure scan now also covers matcher regex/pattern/value
+  fields so a `{$VAR}` baked into any matcher trips the deploy/`-strict` gate.
+- **vcladapt (`cadish adapt`): a hostile VCL source can no longer smuggle an environment
+  placeholder into the generated Cadishfile.** A VCL value containing `{$VAR}` was emitted
+  as a live quoted literal, which cadish's config loader expands at load time — so a
+  crafted input could exfiltrate a process environment secret into a response header or
+  synthetic body. Such values are now routed to a TODO comment (which the loader never
+  expands) instead of being emitted live.
+- **Config load: fixed an O(n²) tokenizer DoS in env-placeholder lexing.** The `{`
+  placeholder look-ahead re-scanned forward once per brace, so a whitespace-free run of
+  `{` re-scanned the same tail every time — quadratic in `tokenize`, which runs before the
+  parser's depth cap on every config load, `cadish check`, k8s CRD config, `vcladapt`
+  re-parse, and the admin `/api/validate` sandbox (~1 MB of `{` was 10+ minutes of CPU). A
+  single linear pre-pass now makes tokenization linear; observable tokenization is
+  unchanged for all inputs.
+- **ACME: a per-registered-domain cap on on-demand issuance (self-DoS hardening).** The
+  on-demand issuance limiter guarded only the account-level new-order rate, not Let's
+  Encrypt's separate ~50-certs-per-registered-domain-per-week limit. Under an operator
+  wildcard DNS (`*.example.com` → cadish), a flood of distinct random SNIs each genuinely
+  issued, burning that one registered domain's whole weekly budget and blocking legitimate
+  new-subdomain issuance for a week. A second token bucket keyed by the SNI's registered
+  domain (eTLD+1) is now checked **in addition to** the global one (both must admit a
+  brand-new order); the per-domain map is bounded (LRU eviction). ALPN/challenge and
+  already-issued/cache paths are unaffected.
+- **`ip` matcher fail-open outside a security scope — fixed.** The `ip` matcher reads the
+  resolved client IP, which the server resolved only when a security gate
+  (`allow`/`deny`/`rate_limit`) was present. An `ip` matcher used from a non-security scope
+  (`respond`/`redirect`/`header`/`route`/`cache_key`) on a site with no security rule read
+  a zero address and silently evaluated false — e.g. `@banned ip 6.6.6.6/32` +
+  `respond @banned 403` passed `check` with 0 warnings but never fired the 403. The server
+  now resolves the client IP whenever an `ip` matcher appears anywhere in the config
+  (computed once at compile; a site with neither a gate nor an `ip` matcher pays nothing).
+- **`rate_limit key ip` now buckets IPv6 clients per `/64`, not per `/128` (rotation
+  defense).** A `key ip` limit keyed on the full `/128` let an attacker handed a whole
+  `/64` by their ISP rotate through its 2^64 addresses to sail past a per-client limit. The
+  client IP is now masked before keying: IPv4 keeps its full `/32`, IPv6 collapses to its
+  `/64` prefix (the smallest routinely single-subscriber allocation), so a whole `/64`
+  shares one bucket. **Behavior change:** distinct IPv6 addresses within one `/64` that were
+  previously separate buckets now share one; two different `/64`s stay distinct and IPv4 is
+  unchanged. The `/64` prefix is a documented default (not yet a config knob).
+
+### Upgrade notes
+- **One-time cache cold-start from the cache-key format changes.** Three fixes in this
+  release change the bytes of the cache key: the scoped-`cache_key` recipe discriminator
+  (scoped sites only), the edge path normalization, and the malformed-`%XX` query fix.
+  On upgrade, affected entries key differently and miss once before repopulating — expect
+  a brief origin-traffic bump. A site with a single/default/no `cache_key` and only
+  already-canonical paths is unaffected by the discriminator; the path-normalization and
+  malformed-query changes only move keys for requests that actually carried a
+  non-canonical path or a malformed escape.
+- **BREAKING (upgrade ordering): apply the updated RBAC manifests BEFORE rolling the
+  new binary.** The ingress/gateway controller and the Layer-1 `k8s://` resolver now
+  require `services: get, list, watch` (previously `get` only) for the Service
+  informer above. With an old ClusterRole still applied, the new binary **fails fast at
+  startup** (a `WaitForCacheSync` error naming `services`) instead of serving. Updated
+  manifests: `deploy/k8s/rbac-controller.yaml`, `deploy/k8s/rbac-controller-scoped.yaml`,
+  `deploy/k8s/rbac-resolver.yaml`, and the Helm chart's ClusterRole
+  (`deploy/k8s/rbac-gateway.yaml` already granted them).
+
 ## [0.2.2] — 2026-06-30
 
 Clustering hardening for the single-location, multi-node "one sharded cache" use case

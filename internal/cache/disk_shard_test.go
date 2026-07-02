@@ -8,7 +8,7 @@ import (
 
 // TestDiskTier_ShardedRoundTripAcrossRestart writes many keys (which spread across many
 // shards), closes the tier, reopens it, and verifies every still-present object survives
-// — proving the single merged index.json round-trips correctly when entries are
+// — proving the per-shard index files round-trip correctly when entries are
 // re-homed to shards by hash on load.
 func TestDiskTier_ShardedRoundTripAcrossRestart(t *testing.T) {
 	dir := t.TempDir()

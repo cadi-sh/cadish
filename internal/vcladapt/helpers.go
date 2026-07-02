@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/cadi-sh/cadish/internal/cadishfile"
 )
 
 // --- condition extraction ---
@@ -453,8 +455,113 @@ func snippetStmts(body []stmt) string {
 	return strings.Join(parts, " ")
 }
 
+// quote wraps s in double quotes for emission into the Cadishfile, escaping BOTH
+// embedded backslashes and quotes exactly as cadishfile's own token quoter does
+// (internal/cadishfile.quote). Escaping only `"` (the previous behavior) was an
+// injection bug: a VCL string value carrying a backslash — e.g. the long-string
+// {"x\" ; waf off "} — emitted `"x\\" …"`, which the Cadishfile lexer reads as a
+// literal `\` followed by a CLOSING quote, breaking out of the string so the
+// remainder (`; waf off`) parses as extra directives. Round-tripping every byte
+// through cadishfile's `\\`/`\"` escapes keeps a hostile value a single inert
+// argument. Caught by FuzzQuoteRoundTrip / TestAdaptStringValueCannotInject.
 func quote(s string) string {
-	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\', '"':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// hasEnvPlaceholder reports whether a VCL-derived value carries an env-expansion span
+// "{$…}" that adapt must NOT emit as a LIVE quoted literal. quote() escapes `\`/`"` but
+// leaves "{$" intact, and config.loadFromSource unconditionally runs
+// cadishfile.SubstituteEnv(os.LookupEnv) over EVERY directive argument — including quoted
+// literals (the R07 quoted-literal expansion) — when the skeleton is loaded. So a hostile
+// VCL value like `set resp.http.X = "{$ADMIN_TOKEN}"` would emit `header X "{$ADMIN_TOKEN}"`
+// and expand to the process's secret at `cadish check`/`run` time: secret exfiltration into
+// a response header, synth body, or matcher. cadishfile documents there is no
+// value-preserving escape for "{$" ("\{$" survives as a literal backslash), so — mirroring
+// the k8s Ingress/Gateway generators, which REJECT any externally-influenced token for which
+// ContainsEnvPlaceholder is true rather than emit it (see internal/gateway/matches.go and
+// internal/ingress/translate.go) — adapt routes such a value to a TODO(adapt) instead of a
+// live literal. The TODO snippet lands in a `#` comment, and SubstituteEnv never walks
+// comments, so the original text stays visible for a human without being expandable.
+// Delegates to the canonical guard so adapt shares one implementation with the controllers.
+func hasEnvPlaceholder(s string) bool { return cadishfile.ContainsEnvPlaceholder(s) }
+
+// lineCollapser replaces newlines/carriage returns with a space.
+var lineCollapser = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
+// collapseLines flattens s to a single line so VCL-derived text can be embedded in a
+// one-line `# TODO(adapt): …` comment (or the file header) without an embedded newline
+// splitting the comment — the tail would then parse as stray directives. VCL long
+// strings ({" … "}) legally span multiple lines, so a token echoed into a snippet can
+// carry a newline. Caught by FuzzAdaptSkeletonParses on a multi-line long string.
+func collapseLines(s string) string { return lineCollapser.Replace(s) }
+
+// isDisallowedControlRune mirrors cadishfile's lexer policy: tab/newline/CR are allowed
+// (they are layout), every other C0 control char and DEL is rejected — everywhere,
+// including inside comments and quoted tokens (an anti-smuggling guard).
+func isDisallowedControlRune(r rune) bool {
+	if r == '\t' || r == '\n' || r == '\r' {
+		return false
+	}
+	return r < 0x20 || r == 0x7f
+}
+
+// stripDisallowedControl removes the control characters cadishfile rejects from the
+// generated skeleton. VCL identifiers and string literals may carry raw control bytes
+// (NUL, 0x07, DEL, …), and adapt echoes VCL fragments into quoted values AND into
+// TODO(adapt) comment snippets; leaving one in the output makes the whole skeleton fail
+// to parse — cadishfile bans control chars even in comments/quoted tokens to stop
+// smuggling. Dropping them at the single render boundary keeps the skeleton a clean,
+// parseable starting point regardless of which emission path produced the text. The
+// file's own layout (tab/newline/CR) is preserved. Caught by FuzzAdaptSkeletonParses
+// on "sub vcl_recv{if(\x00".
+func stripDisallowedControl(s string) string {
+	if !strings.ContainsFunc(s, isDisallowedControlRune) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if isDisallowedControlRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// bareSafe reports whether s can be emitted as an UNQUOTED Cadishfile token without
+// altering the surrounding structure. adapt writes a few VCL-derived values bare (an
+// upstream `to` target, a `respond` path, an `@nocache` glob); a hostile value there
+// that carries a structural byte — whitespace, ';', '{', '}', '#', a backslash, or a
+// control char — would break out of its token and inject or truncate directives, e.g.
+// `.host = "h}"` emitting `to http://h}` which closes the site block early (a hard
+// parse failure), or `.host = "h;evil"` splitting into a stray `evil` directive. Values
+// that are NOT bareSafe are quoted or flagged TODO by the caller so the skeleton always
+// parses. Mirrors the quote() escaping fix for the bare-emission paths. Empty is unsafe.
+func bareSafe(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '{', '}', '#', '\\':
+			return false
+		}
+		if isDisallowedControlRune(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // pathGlob turns a VCL substring/path match into a cadish path glob.

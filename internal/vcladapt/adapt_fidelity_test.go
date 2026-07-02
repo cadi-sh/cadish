@@ -119,7 +119,9 @@ sub vcl_recv { if (req.url ~ "(foo)\1bar") { return(pass); } }`
 // still map to path_regex.
 func TestAdaptValidRE2RegexStillMaps(t *testing.T) {
 	out := Adapt("t.vcl", `sub vcl_recv { if (req.url ~ "(?i)\.(jpg|png)$") { return(pass); } }`).Cadishfile
-	if !strings.Contains(out, `pass path_regex "(?i)\.(jpg|png)$"`) {
+	// The backslash is emitted doubled (quote() is cadishfile-canonical); the lexer
+	// reads `\\` back to `\`, so the compiled RE2 pattern is identical.
+	if !strings.Contains(out, `pass path_regex "(?i)\\.(jpg|png)$"`) {
 		t.Errorf("valid RE2 regex should still map to path_regex:\n%s", out)
 	}
 }

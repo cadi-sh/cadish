@@ -494,7 +494,7 @@ func buildEdgeSites(t *testing.T, src string) []edgeSite {
 		if perr != nil {
 			t.Fatalf("edgeir.Project: %v", perr)
 		}
-		sites = append(sites, edgeSite{hosts: strings.Join(p.EdgeHosts(), ","), ir: ir, rep: rep})
+		sites = append(sites, edgeSite{hosts: strings.Join(p.ViewHosts(), ","), ir: ir, rep: rep})
 	}
 	return sites
 }

@@ -1,0 +1,26 @@
+{
+  "name": "41-scoped-key-discriminator",
+  "cadishfile": "example.com {\n    @a header X-A true\n    @b header X-B true\n    cache_key @a       host path\n    cache_key @b       host path\n    cache_key default  query\n    cache_ttl default ttl 60s\n    header +cache_key X-Key\n    header +cache_status X-Cache\n}",
+  "cases": [
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/foo", "header": { "X-A": ["true"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/foo", "header": { "X-B": ["true"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/foo", "query": { "p": ["1"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/foo" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS"
+    }
+  ]
+}

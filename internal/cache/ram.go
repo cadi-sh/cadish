@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // ramEntry is one in-memory cached object.
@@ -13,12 +14,66 @@ type ramEntry struct {
 	meta ObjectMeta
 	data []byte
 	el   *list.Element // position in the CLOCK ring (eviction order)
+	// charge is the number of bytes this entry accounts against its shard's budget:
+	// its pinned body backing (cap of the data slice) PLUS the per-entry bookkeeping
+	// overhead (key + meta string bytes + the fixed struct/list/map cost — see
+	// entryOverhead). It is computed ONCE at commit and stored so every removal path
+	// (evict / replace / delete) subtracts EXACTLY what commit added, keeping curBytes
+	// (and its atomic mirror) free of drift regardless of the overhead formula.
+	charge int64
 	// ref is the CLOCK "referenced" bit: a read (Get) sets it WITHOUT taking the
 	// shard write lock or mutating the ring, so concurrent hits to one hot key no
 	// longer serialize. Eviction (under the write lock) consults it to grant a
 	// recently-read entry one second chance before reclaiming it. atomic so the
 	// RLock read path and the Lock eviction path can touch it safely.
 	ref atomic.Bool
+}
+
+// Per-entry bookkeeping overhead (M1). The RAM tier's byte budget must approximate real
+// RSS, but charging only len(data) ignores everything ELSE a cached object pins: the key
+// bytes, the ObjectMeta string bytes, the heap-allocated ramEntry struct, its CLOCK-ring
+// list node, and its map bucket slot. For a tiny-object workload that uncounted overhead
+// is 2-3x the body, so a nominally-44GiB tier can drive a 64GiB box to OOM. We charge it
+// explicitly and symmetrically (commit adds, every removal subtracts the same stored
+// charge).
+//
+// entryFixedOverhead is the size-INDEPENDENT part, measured from the real struct layouts
+// at COMPILE time via unsafe.Sizeof (so it automatically tracks any field change) plus a
+// documented estimate of the Go runtime map's per-entry cost:
+//   - unsafe.Sizeof(ramEntry{}): the heap entry struct — embeds ObjectMeta (its string
+//     HEADERS + ints + bools), the data slice header, the *list.Element and the atomic
+//     ref bit. The string CONTENTS are charged separately (entryOverhead), since Sizeof
+//     counts only the 16-byte headers, not the backing arrays.
+//   - unsafe.Sizeof(list.Element{}): the CLOCK-ring node heap-allocated per entry
+//     (next/prev/list pointers + the Value interface holding the key string header).
+//   - mapEntryBytes: the runtime map cost per key/elem pair — the bucket slot (string
+//     key header + *ramEntry + a tophash byte) plus amortized bucket/overflow/load-factor
+//     slack. This is not derivable from the language, so it is a deliberately
+//     conservative constant: a bucket holds 8 slots of ~25B of directly-attributable
+//     state and Go regrows at ~6.5/8 load, putting the per-live-entry cost near 30-50B;
+//     we take the high end (48) so we round toward OVER-charging, never under.
+const (
+	entryStructBytes   = int64(unsafe.Sizeof(ramEntry{}))
+	listElemBytes      = int64(unsafe.Sizeof(list.Element{}))
+	mapEntryBytes      = int64(48)
+	entryFixedOverhead = entryStructBytes + listElemBytes + mapEntryBytes
+)
+
+// entryOverhead is the accounting weight of everything a cached object pins BESIDES its
+// body backing: the key's bytes, its ObjectMeta string contents, and the fixed per-entry
+// structs. Added to the pinned body bytes (cap of the data slice) it yields the entry's
+// total charge against the shard budget. Applied symmetrically at commit and removal.
+func entryOverhead(k string, m ObjectMeta) int64 {
+	return int64(len(k)) + metaStringBytes(m) + entryFixedOverhead
+}
+
+// metaStringBytes sums the backing bytes of an ObjectMeta's string fields EXCEPT Key —
+// the map key and meta.Key share one backing array, already counted via entryOverhead's
+// key argument, so counting it here would double-charge. Tier is included: though it is
+// not persisted, a live entry still pins the string.
+func metaStringBytes(m ObjectMeta) int64 {
+	return int64(len(m.ContentType) + len(m.ETag) + len(m.LastModified) +
+		len(m.ContentEncoding) + len(m.Vary) + len(m.Tier))
 }
 
 // ramShard is one independent lock domain of the RAM tier: its own mutex, map, LRU
@@ -125,7 +180,7 @@ func (r *RAMTier) Get(key string) (*Reader, bool) {
 	// holds the bytes.Reader inline and exposes WriteTo for the zero-copy HIT serve.
 	rc := bytesReaderPool.Get().(*bytesReadCloser)
 	rc.r.Reset(e.data)
-	return &Reader{Meta: e.meta, ReadCloser: rc}, true
+	return newReader(e.meta, rc), true
 }
 
 // bytesReaderPool recycles the per-HIT RAM readers. A reader is taken in Get and
@@ -166,6 +221,17 @@ func (r *RAMTier) Writer(meta ObjectMeta) (TierWriter, error) {
 // directly) and their buffers are never pooled, so the pool only ever holds
 // small backings.
 const ramPoolMaxObject = 64 << 10 // 64 KiB
+
+// ramBufSlackAbs is the absolute wasted-tail threshold (M2) above which the large-object
+// commit copies the body into an exact-size slice instead of pinning the bytes.Buffer's
+// doubled backing array. A bytes.Buffer grows by DOUBLING, so a 65KiB body can sit in a
+// 128KiB array — pinning the whole array wastes up to ~50% of the charged bytes. It is
+// paired with a >25% RELATIVE test (waste*4 > cap): we pay the one-time copy only when
+// the slack is BOTH sizeable in absolute terms (so reclaiming it is worth an alloc +
+// memmove of up to 64MiB) AND a real fraction of the array (so we are not copying a
+// nearly-full buffer to shave a sliver). Below the threshold we alias and instead charge
+// cap() (see commit), so the tolerated waste is at least ACCOUNTED, never under-counted.
+const ramBufSlackAbs = 16 << 10 // 16 KiB
 
 // ramBufPool recycles write buffers for the small-object put path, cutting the
 // per-put allocation/GC churn under write-heavy load. A buffer is only returned
@@ -247,7 +313,7 @@ func (r *RAMTier) Delete(key string) {
 	if !ok {
 		return
 	}
-	s.curBytes -= int64(len(old.data))
+	s.curBytes -= old.charge
 	s.lru.Remove(old.el)
 	delete(s.items, key)
 	atomic.StoreInt64(&s.atomicBytes, s.curBytes)
@@ -287,18 +353,28 @@ func (r *RAMTier) commit(meta ObjectMeta, data []byte) bool {
 	size := int64(len(data))
 	meta.Size = size
 
-	// An object larger than this shard's cap is not cacheable here. This mirrors the
-	// pre-sharding "larger than the whole tier" guard: the object streams through
+	// The object's total charge against the shard budget: its pinned body backing plus
+	// the per-entry overhead (M1). We charge cap(data), NOT len — the large-object commit
+	// path (ramWriter.Commit) may hand us a slice whose backing array is bigger than len
+	// (a bytes.Buffer grows by doubling); charging the true pinned footprint keeps
+	// curBytes tracking real RSS. meta.Size stays len(data): it is the logical body
+	// length replayed as Content-Length, independent of accounting.
+	charge := int64(cap(data)) + entryOverhead(meta.Key, meta)
+
+	// An object whose CHARGE exceeds this shard's cap is not cacheable here. This mirrors
+	// the pre-sharding "larger than the whole tier" guard: the object streams through
 	// uncached and never wedges the shard. (With an N-way split a shard's cap is
 	// maxBytes/N, so the effective single-object ceiling is smaller — acceptable for a
-	// hot small-object cache; oversized objects belong on disk anyway.)
-	if size > s.maxBytes {
+	// hot small-object cache; oversized objects belong on disk anyway.) Using charge (not
+	// bare len) also guarantees the eviction loop below terminates: charge <= maxBytes,
+	// so once the shard drains the new object always fits.
+	if charge > s.maxBytes {
 		return false
 	}
 
 	// Replace existing entry of the same key.
 	if old, ok := s.items[meta.Key]; ok {
-		s.curBytes -= int64(len(old.data))
+		s.curBytes -= old.charge
 		s.lru.Remove(old.el)
 		delete(s.items, meta.Key)
 	}
@@ -311,7 +387,7 @@ func (r *RAMTier) commit(meta ObjectMeta, data []byte) bool {
 	// commit holds the exclusive Lock, so no concurrent Get can re-set a ref bit during
 	// the sweep — after at most one full lap every surviving entry has a clear bit, so
 	// the loop always reaches a victim.
-	for s.curBytes+size > s.maxBytes {
+	for s.curBytes+charge > s.maxBytes {
 		back := s.lru.Back()
 		if back == nil {
 			break
@@ -328,14 +404,14 @@ func (r *RAMTier) commit(meta ObjectMeta, data []byte) bool {
 			s.lru.MoveToFront(ev.el) // give it another lap before reconsidering
 			continue
 		}
-		s.curBytes -= int64(len(ev.data))
+		s.curBytes -= ev.charge
 		delete(s.items, ek)
 		s.lru.Remove(back)
 	}
 
 	el := s.lru.PushFront(meta.Key)
-	s.items[meta.Key] = &ramEntry{meta: meta, data: data, el: el}
-	s.curBytes += size
+	s.items[meta.Key] = &ramEntry{meta: meta, data: data, el: el, charge: charge}
+	s.curBytes += charge
 	// Mirror the updated count into the atomic so Bytes()/Stats() can read it without
 	// taking this shard's lock.
 	atomic.StoreInt64(&s.atomicBytes, s.curBytes)
@@ -415,9 +491,20 @@ func (w *ramWriter) Commit() error {
 			w.stored = w.tier.commit(w.meta, data)
 			putRAMBuf(w.buf)
 		} else {
-			// Large object: hand the buffer's backing straight to the entry (zero
-			// copy) and do not recycle it — the entry now owns that array.
-			w.stored = w.tier.commit(w.meta, b)
+			// Large object: normally hand the buffer's backing straight to the entry
+			// (zero copy) and do not recycle it — the entry owns that array, and commit
+			// charges cap() so any doubling slack is accounted. But when the wasted tail
+			// is both large in absolute terms AND a big fraction of the array (M2), the
+			// pinned slack is real RAM worth reclaiming, so we pay a one-time copy into an
+			// exact-size slice. Tradeoff: the copy costs an alloc + a memmove of up to
+			// 64MiB, but a bytes.Buffer that just doubled can pin up to ~2x the body, so
+			// above the threshold reclaiming wins; below it, aliasing + charging cap wins.
+			data := b
+			if waste := cap(b) - len(b); waste > ramBufSlackAbs && waste*4 > cap(b) {
+				data = make([]byte, len(b))
+				copy(data, b)
+			}
+			w.stored = w.tier.commit(w.meta, data)
 		}
 	}
 	// On overflow w.buf is already nil (dropBuffer), so there is nothing to recycle.

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // idleTimeoutReader wraps an origin response body with a stall/idle watchdog.
@@ -32,6 +33,12 @@ type idleTimeoutReader struct {
 
 	sweeper     *idleSweeper
 	idleTimeout time.Duration
+	// restampEvery is the minimum drift (nanoseconds) before Read re-stamps the shared
+	// progress clock — a fraction of idleTimeout (timeout/8). It coarsens the per-chunk
+	// atomic store so a fast stream does not ping-pong a cache line with the sweeper on
+	// every Read while still keeping the stamp fresh enough that an actively-reading
+	// stream is never falsely reaped (the sweeper reaps only at idleTimeout).
+	restampEvery int64
 
 	lastProgressNanos atomic.Int64
 	watchdogHit       atomic.Bool
@@ -50,7 +57,10 @@ func newIdleTimeoutReader(sw *idleSweeper, rc io.ReadCloser, idleTimeout time.Du
 		return r
 	}
 	r.sweeper = sw
-	r.lastProgressNanos.Store(time.Now().UnixNano())
+	// Re-stamp at most once per timeout/8 of progress (see restampEvery). A tiny
+	// timeout floors to 0, degrading to stamp-every-read — same as before, still correct.
+	r.restampEvery = int64(idleTimeout) / 8
+	r.lastProgressNanos.Store(sw.now())
 	sw.register(r)
 	return r
 }
@@ -61,7 +71,14 @@ func newIdleTimeoutReader(sw *idleSweeper, rc io.ReadCloser, idleTimeout time.Du
 func (r *idleTimeoutReader) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	if r.sweeper != nil && n > 0 {
-		r.lastProgressNanos.Store(time.Now().UnixNano())
+		// Coarse re-stamp: only write the shared progress clock once it has drifted past
+		// timeout/8. The sweeper tolerates that slack (it reaps at idleTimeout), so we
+		// avoid an atomic store — a write to the very line the process-wide sweeper loads
+		// — on every chunk of a fast stream.
+		now := r.sweeper.now()
+		if now-r.lastProgressNanos.Load() >= r.restampEvery {
+			r.lastProgressNanos.Store(now)
+		}
 	}
 	if err != nil && r.sweeper != nil {
 		r.deregister()
@@ -116,24 +133,52 @@ const minSweepInterval = 250 * time.Millisecond
 type idleSweeper struct {
 	baseInterval time.Duration // derived from the GLOBAL idle timeout (the upper bound)
 
+	// The active reader set is SHARDED (sweepShards ways) so registering/deregistering a
+	// streamed response — which every origin-streamed response does when the watchdog is
+	// on — hits only ONE shard mutex instead of a single process-wide lock that
+	// serialized stream setup/teardown at high concurrency. A reader is routed to a shard
+	// by its pointer identity (stable for its lifetime), so register/deregister/reap for
+	// a reader always hit the same shard.
+	shards [sweepShards]sweepShard
+
+	interval  atomic.Int64 // current desired scan period (nanos), read lock-free by the run loop
+	startOnce sync.Once    // starts the run goroutine on first register
+	stopOnce  sync.Once
+	stop      chan struct{}
+	wake      chan struct{} // signals the run loop to re-arm its timer
+	now       func() int64
+}
+
+// sweepShards is how many independent lock domains the active reader set is split into,
+// mirroring the cache tier's 64-way sharding.
+const sweepShards = 64
+
+// sweepShard is one lock domain of the sweeper: its own slice of the active set and the
+// per-idleTimeout counts, plus a cached local-min timeout published lock-free so the
+// global interval can be recomputed without taking every shard lock.
+type sweepShard struct {
 	mu     sync.Mutex
 	active map[*idleTimeoutReader]struct{}
-	// timeoutCounts is the count of currently-active readers per idleTimeout value
-	// (R06). The min-timeout that drives the scan period is derived by iterating THIS
-	// map, whose size is bounded by the number of DISTINCT timeout values in the config
-	// (effectively a small constant: the global idle plus each upstream's between_bytes)
-	// — NOT by the number of active readers. So register/deregister stay O(distinct
-	// timeouts) instead of the old O(N) scan of the whole active set, which made
-	// stream setup/teardown O(N^2) and serialized at high concurrency. Membership is
-	// kept in lockstep with `active`: a reader's bucket is incremented exactly when it
-	// enters `active` and decremented exactly when it leaves (register / deregister /
-	// collectStale), via addLocked/removeLocked, so the counts never drift.
+	// timeoutCounts is the count of active readers in THIS shard per idleTimeout value.
+	// Its size is bounded by the DISTINCT timeout values in the config (a small
+	// constant: global idle + each upstream's between_bytes), so add/remove stay
+	// O(distinct timeouts), never O(active readers). Kept in lockstep with `active`.
 	timeoutCounts map[time.Duration]int
-	interval      time.Duration // current desired scan period
-	started       bool
-	stop          chan struct{}
-	wake          chan struct{} // signals the run loop to re-arm its timer
-	now           func() int64
+	// localMin is the smallest active idleTimeout in this shard (nanos; 0 = empty),
+	// published as an atomic so recomputeInterval reads every shard's contribution
+	// lock-free. Updated under mu whenever the shard's distinct-timeout set changes.
+	localMin atomic.Int64
+}
+
+// sweepShardIndex routes a reader to a shard by hashing its pointer identity. Low
+// pointer bits are allocation-alignment zeros, so a splitmix-style mix spreads them
+// before masking. Stable for the reader's lifetime.
+func sweepShardIndex(r *idleTimeoutReader) uint32 {
+	x := uint64(uintptr(unsafe.Pointer(r)))
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	return uint32(x % sweepShards)
 }
 
 // sweepInterval derives the scan period from the idle timeout: half the timeout,
@@ -161,78 +206,104 @@ func newIdleSweeper(interval time.Duration) *idleSweeper {
 	if interval <= 0 {
 		interval = minSweepInterval
 	}
-	return &idleSweeper{
-		baseInterval:  interval,
-		interval:      interval,
-		active:        make(map[*idleTimeoutReader]struct{}),
-		timeoutCounts: make(map[time.Duration]int),
-		stop:          make(chan struct{}),
-		wake:          make(chan struct{}, 1),
-		now:           func() int64 { return time.Now().UnixNano() },
+	s := &idleSweeper{
+		baseInterval: interval,
+		stop:         make(chan struct{}),
+		wake:         make(chan struct{}, 1),
+		now:          func() int64 { return time.Now().UnixNano() },
 	}
+	s.interval.Store(int64(interval))
+	for i := range s.shards {
+		s.shards[i].active = make(map[*idleTimeoutReader]struct{})
+		s.shards[i].timeoutCounts = make(map[time.Duration]int)
+	}
+	return s
 }
 
 func (s *idleSweeper) register(r *idleTimeoutReader) {
-	s.mu.Lock()
-	s.addLocked(r)
-	changed := s.recomputeIntervalLocked()
-	if !s.started {
-		s.started = true
-		go s.run()
-	}
-	s.mu.Unlock()
-	if changed {
+	sh := &s.shards[sweepShardIndex(r)]
+	sh.mu.Lock()
+	minChanged := sh.addLocked(r)
+	sh.mu.Unlock()
+	s.startOnce.Do(func() { go s.run() })
+	// Only recompute the global interval when THIS shard's min timeout changed (a new
+	// distinct-min appeared): the common register just bumps an existing bucket count.
+	if minChanged && s.recomputeInterval() {
 		s.signalWake()
 	}
 }
 
 func (s *idleSweeper) deregister(r *idleTimeoutReader) {
-	s.mu.Lock()
-	s.removeLocked(r)
-	changed := s.recomputeIntervalLocked()
-	s.mu.Unlock()
-	if changed {
+	sh := &s.shards[sweepShardIndex(r)]
+	sh.mu.Lock()
+	minChanged := sh.removeLocked(r)
+	sh.mu.Unlock()
+	if minChanged && s.recomputeInterval() {
 		s.signalWake()
 	}
 }
 
-// addLocked inserts r into the active set and increments its timeout bucket EXACTLY
-// once (idempotent if r is already present). Caller holds s.mu.
-func (s *idleSweeper) addLocked(r *idleTimeoutReader) {
-	if _, exists := s.active[r]; exists {
-		return
+// addLocked inserts r into this shard's active set and increments its timeout bucket
+// EXACTLY once (idempotent if r is already present). It returns whether the shard's
+// local-min timeout changed (so the caller may recompute the global interval). Caller
+// holds sh.mu.
+func (sh *sweepShard) addLocked(r *idleTimeoutReader) bool {
+	if _, exists := sh.active[r]; exists {
+		return false
 	}
-	s.active[r] = struct{}{}
-	s.timeoutCounts[r.idleTimeout]++
+	sh.active[r] = struct{}{}
+	sh.timeoutCounts[r.idleTimeout]++
+	return sh.refreshLocalMinLocked()
 }
 
-// removeLocked deletes r from the active set and decrements its timeout bucket EXACTLY
-// once (no-op if r was already removed — e.g. reaped by collectStale before its Read
-// errored and called deregister). Dropping a bucket to zero deletes the key so the
-// map stays bounded by the live distinct-timeout set. Caller holds s.mu.
-func (s *idleSweeper) removeLocked(r *idleTimeoutReader) {
-	if _, ok := s.active[r]; !ok {
-		return
+// removeLocked deletes r from this shard's active set and decrements its timeout bucket
+// EXACTLY once (no-op if r was already removed — e.g. reaped by collectStale before its
+// Read errored and called deregister). Dropping a bucket to zero deletes the key so the
+// map stays bounded by the live distinct-timeout set. Returns whether the shard's
+// local-min changed. Caller holds sh.mu.
+func (sh *sweepShard) removeLocked(r *idleTimeoutReader) bool {
+	if _, ok := sh.active[r]; !ok {
+		return false
 	}
-	delete(s.active, r)
-	if s.timeoutCounts[r.idleTimeout] <= 1 {
-		delete(s.timeoutCounts, r.idleTimeout)
+	delete(sh.active, r)
+	if sh.timeoutCounts[r.idleTimeout] <= 1 {
+		delete(sh.timeoutCounts, r.idleTimeout)
 	} else {
-		s.timeoutCounts[r.idleTimeout]--
+		sh.timeoutCounts[r.idleTimeout]--
 	}
+	return sh.refreshLocalMinLocked()
 }
 
-// recomputeIntervalLocked sets s.interval to the scan period for the SMALLEST
-// active reader timeout, never exceeding the global baseInterval. It derives the min
-// by iterating timeoutCounts (bounded by the number of DISTINCT active timeouts), so
-// it is O(distinct timeouts), not O(active readers) — the R06 fix. Returns true when
-// the interval changed (so the run loop must re-arm). Caller holds s.mu.
-func (s *idleSweeper) recomputeIntervalLocked() bool {
-	want := s.baseInterval
+// refreshLocalMinLocked recomputes this shard's smallest active timeout (O(distinct
+// timeouts in the shard)) and publishes it to the localMin atomic. Returns whether it
+// changed. Caller holds sh.mu.
+func (sh *sweepShard) refreshLocalMinLocked() bool {
 	var minTimeout time.Duration
-	for d := range s.timeoutCounts {
+	for d := range sh.timeoutCounts {
 		if minTimeout == 0 || d < minTimeout {
 			minTimeout = d
+		}
+	}
+	if int64(minTimeout) != sh.localMin.Load() {
+		sh.localMin.Store(int64(minTimeout))
+		return true
+	}
+	return false
+}
+
+// recomputeInterval sets s.interval to the scan period for the SMALLEST active reader
+// timeout across ALL shards, never exceeding the global baseInterval. It derives the
+// min by reading each shard's published localMin atomic (lock-free, O(shards)), so it
+// never takes a shard lock and never scans the active set. Returns true when the
+// interval changed (so the run loop must re-arm).
+func (s *idleSweeper) recomputeInterval() bool {
+	want := s.baseInterval
+	var minTimeout time.Duration
+	for i := range s.shards {
+		if m := time.Duration(s.shards[i].localMin.Load()); m > 0 {
+			if minTimeout == 0 || m < minTimeout {
+				minTimeout = m
+			}
 		}
 	}
 	if minTimeout > 0 {
@@ -240,8 +311,8 @@ func (s *idleSweeper) recomputeIntervalLocked() bool {
 			want = d
 		}
 	}
-	if want != s.interval {
-		s.interval = want
+	if int64(want) != s.interval.Load() {
+		s.interval.Store(int64(want))
 		return true
 	}
 	return false
@@ -256,9 +327,7 @@ func (s *idleSweeper) signalWake() {
 }
 
 func (s *idleSweeper) curInterval() time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.interval
+	return time.Duration(s.interval.Load())
 }
 
 func (s *idleSweeper) run() {
@@ -288,31 +357,38 @@ func (s *idleSweeper) run() {
 
 func (s *idleSweeper) collectStale() []*idleTimeoutReader {
 	now := s.now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var stale []*idleTimeoutReader
-	for r := range s.active {
-		if now-r.lastProgressNanos.Load() > int64(r.idleTimeout) {
-			stale = append(stale, r)
-			s.removeLocked(r) // keep timeoutCounts in lockstep with the active set
+	changed := false
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for r := range sh.active {
+			if now-r.lastProgressNanos.Load() > int64(r.idleTimeout) {
+				stale = append(stale, r)
+				if sh.removeLocked(r) { // keep timeoutCounts in lockstep with the active set
+					changed = true
+				}
+			}
 		}
+		sh.mu.Unlock()
+	}
+	if changed {
+		s.recomputeInterval() // the run loop re-arms from curInterval right after
 	}
 	return stale
 }
 
 // Stop terminates the sweeper goroutine (if started). Idempotent.
 func (s *idleSweeper) Stop() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	select {
-	case <-s.stop:
-	default:
-		close(s.stop)
-	}
+	s.stopOnce.Do(func() { close(s.stop) })
 }
 
 func (s *idleSweeper) activeLen() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.active)
+	n := 0
+	for i := range s.shards {
+		s.shards[i].mu.Lock()
+		n += len(s.shards[i].active)
+		s.shards[i].mu.Unlock()
+	}
+	return n
 }

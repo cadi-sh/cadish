@@ -95,27 +95,53 @@ func TestControllerRBACGrantsServices(t *testing.T) {
 	}
 }
 
-// TestControllerRBACServicesIsGetOnly pins least privilege on the `services` rule: the
-// controller does a direct GET of the single publish Service (resolvePublishAddress) and
-// keeps NO Service informer/lister, so `get` is the only verb it needs. Granting list or
-// watch would be unused over-privilege (it could enumerate every Service in the cluster).
-// This locks the rule to verbs that are a subset of {get} across both controller manifests.
-func TestControllerRBACServicesIsGetOnly(t *testing.T) {
+// TestControllerRBACServicesVerbs pins the `services` rule to exactly get/list/watch
+// across EVERY shipped RBAC surface that runs the Layer-1 resolver — the two controller
+// manifests, the standalone resolver ClusterRole, the Gateway controller, and the Helm
+// chart's ClusterRole. Each needs:
+//   - `get` — the status writer's direct GET of the single publish Service
+//     (resolvePublishAddress);
+//   - `list`/`watch` — the Layer-1 resolver's Service informer (CAD-11): EndpointSlices
+//     key ports by NAME, so a multi-port Service referenced by port NUMBER is
+//     disambiguated from the Service spec; without list/watch the informer cache never
+//     syncs and the binary FAILS AT STARTUP (WaitForCacheSync names services). An old
+//     ClusterRole under a new binary is an upgrade-ordering break — this guard keeps
+//     every shipped manifest carrying the full verb set.
+//
+// The Helm template is asserted with the same text regex the other files use: its
+// `services` rule lines are plain YAML (no templating inside the rule), so the match is
+// exact; if templating is ever introduced there, switch that file to line checks.
+//
+// Any WRITE verb on services would be over-privilege and must never appear, in any file.
+func TestControllerRBACServicesVerbs(t *testing.T) {
 	// Match the services rule's verbs list: `resources: ["services"]` then `verbs: [...]`.
 	rule := regexp.MustCompile(`(?s)resources:\s*\[\s*"services"\s*\]\s*\n\s*verbs:\s*\[([^\]]*)\]`)
-	for _, f := range []string{"k8s/rbac-controller.yaml", "k8s/rbac-controller-scoped.yaml"} {
+	files := []string{
+		"k8s/rbac-controller.yaml",
+		"k8s/rbac-controller-scoped.yaml",
+		"k8s/rbac-resolver.yaml",
+		"k8s/rbac-gateway.yaml",
+		"helm/cadish/templates/controller.yaml",
+	}
+	for _, f := range files {
 		src := readDeploy(t, f)
-		m := rule.FindStringSubmatch(src)
-		if m == nil {
+		matches := rule.FindAllStringSubmatch(src, -1)
+		if len(matches) == 0 {
 			t.Fatalf("%s: could not find the `services` rule verbs", f)
 		}
-		verbs := m[1]
-		if !strings.Contains(verbs, "get") {
-			t.Errorf("%s: services rule must grant `get` (status writer reads the publish Service); got verbs [%s]", f, verbs)
-		}
-		for _, over := range []string{"list", "watch", "create", "update", "patch", "delete"} {
-			if strings.Contains(verbs, over) {
-				t.Errorf("%s: services rule grants over-broad verb %q (the controller only GETs the publish Service); got verbs [%s]", f, over, verbs)
+		// Every services rule in the file must carry the read triple and no writes
+		// (each file currently has exactly one; -1 keeps a future second rule honest).
+		for _, m := range matches {
+			verbs := m[1]
+			for _, need := range []string{"get", "list", "watch"} {
+				if !strings.Contains(verbs, need) {
+					t.Errorf("%s: services rule must grant %q (publish-Service GET + the CAD-11 Service informer; an old ClusterRole hard-fails the new binary at startup); got verbs [%s]", f, need, verbs)
+				}
+			}
+			for _, over := range []string{"create", "update", "patch", "delete"} {
+				if strings.Contains(verbs, over) {
+					t.Errorf("%s: services rule grants WRITE verb %q (cadish only reads Services); got verbs [%s]", f, over, verbs)
+				}
 			}
 		}
 	}

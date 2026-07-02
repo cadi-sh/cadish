@@ -254,6 +254,47 @@ func TestFetch_404_ReturnsErrNotFound(t *testing.T) {
 	}
 }
 
+// TestFetch_5xxMentioningNoSuchKey_NotTreatedAsNotFound guards the isNotFound
+// precision fix: classification is on the structured status / error CODE only, never
+// a substring of the rendered error string. A genuine 5xx whose message merely
+// mentions the token "NoSuchKey" (here an InternalError referencing a key) must NOT
+// be misclassified as a 404 — that would wrongly fall a chain through and/or
+// negative-cache a transient server error.
+func TestFetch_5xxMentioningNoSuchKey_NotTreatedAsNotFound(t *testing.T) {
+	o, _ := newOrigin(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusInternalServerError)
+		io.WriteString(w, `<?xml version="1.0"?><Error><Code>InternalError</Code><Message>backend failed resolving NoSuchKey reference for NotFound object</Message></Error>`)
+	})
+
+	resp, err := o.Fetch(context.Background(), req(testKey, ""))
+	if resp != nil {
+		resp.Body.Close()
+		t.Fatalf("resp = %v want nil on 5xx", resp)
+	}
+	if err == nil {
+		t.Fatal("err = nil want a 5xx error")
+	}
+	if errors.Is(err, origin.ErrNotFound) {
+		t.Fatalf("err = %v must NOT be ErrNotFound: a 5xx whose message mentions NoSuchKey/NotFound is not a 404", err)
+	}
+	if origin.StatusOf(err) != http.StatusInternalServerError {
+		t.Fatalf("StatusOf = %d want 500 (err=%v)", origin.StatusOf(err), err)
+	}
+}
+
+// TestIsNotFound_CodeVsSubstring is a unit-level guard on the classifier: a genuine
+// NoSuchKey (structured status/code) is not-found; an unrelated error whose message
+// merely contains the substring "NoSuchKey" is NOT.
+func TestIsNotFound_CodeVsSubstring(t *testing.T) {
+	if isNotFound(errors.New("wrapped: could not load NoSuchKey manifest entry NotFound=true")) {
+		t.Fatal("plain error mentioning NoSuchKey/NotFound was misclassified as not-found (substring match regression)")
+	}
+	if isNotFound(nil) {
+		t.Fatal("nil error must not be not-found")
+	}
+}
+
 func TestFetch_5xx_IsStatusErrorNotNotFound(t *testing.T) {
 	o, _ := newOrigin(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
@@ -369,6 +410,31 @@ func isTimeout(err error) bool {
 		return true
 	}
 	return false
+}
+
+// TestFetch_DoesNotMutateSharedRequest guards the shared-state fix: a chain reuses
+// the SAME *origin.Request across every origin it tries, so Fetch must derive its S3
+// key locally and leave in.Key untouched. A leading-slash key must still resolve to
+// the same object (leading slash stripped for S3) while the caller's Request is left
+// exactly as passed.
+func TestFetch_DoesNotMutateSharedRequest(t *testing.T) {
+	o, fs := newOrigin(t, okHandler)
+
+	const rawKey = "/videos/clip.mp4"
+	in := &origin.Request{Key: rawKey}
+	resp, err := o.Fetch(context.Background(), in)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	resp.Body.Close()
+
+	if in.Key != rawKey {
+		t.Fatalf("Fetch mutated the shared request: in.Key = %q want unchanged %q", in.Key, rawKey)
+	}
+	// The leading slash must still be stripped on the wire (S3 keys have no leading /).
+	if strings.HasPrefix(strings.TrimPrefix(fs.lastPath, "/"+testBucket), "//") {
+		t.Fatalf("upstream path = %q: leading slash not stripped from key", fs.lastPath)
+	}
 }
 
 // TestFetch_RejectsWrite guards the P0 fix: s3origin is a READ-ONLY origin. It used

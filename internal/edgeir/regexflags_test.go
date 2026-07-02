@@ -35,6 +35,15 @@ func TestSplitRE2Flags(t *testing.T) {
 		{"negation", `(?-i)abc`, "", "", false},
 		{"scopedFlagGroup", `(?i:abc)def`, "", "", false},
 		{"midPatternFlag", `^/a(?i)b`, "", "", false},
+		// F11: a case-insensitive `(?i)` pattern carrying ANY non-ASCII byte must DELEGATE
+		// (JS `i` folds only ASCII, so it would UNDER-match RE2's full-Unicode fold).
+		{"ciNonASCIILiteral", `(?i)^/café$`, "", "", false},
+		{"ciNonASCIIClass", `(?i)^/[Ä-ü]+$`, "", "", false},
+		{"ciMultiFlagNonASCII", `(?is)^/naïve`, "", "", false},
+		// …but a non-ASCII pattern WITHOUT case-insensitivity stays edge-native (no fold
+		// divergence), and an ASCII-only `(?i)` stays edge-native (folds identically).
+		{"nonASCIINoFlag", `^/café$`, `^/café$`, "", true},
+		{"nonASCIIDotallOnly", `(?s)^/café.*`, `^/café.*`, "s", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

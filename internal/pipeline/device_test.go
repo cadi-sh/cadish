@@ -48,8 +48,8 @@ func TestUsesDeviceClassificationHeaderUnkeyed(t *testing.T) {
 	if !p.UsesDeviceClassification() {
 		t.Fatal("UsesDeviceClassification() = false, want true (device reflected in a header)")
 	}
-	if _, ok := p.EdgeDeviceClassifier(); !ok {
-		t.Error("EdgeDeviceClassifier() ok = false, want true (classifier must ship to the edge for header reflection)")
+	if _, ok := p.DeviceClassifierView(); !ok {
+		t.Error("DeviceClassifierView() ok = false, want true (classifier must ship to the edge for header reflection)")
 	}
 }
 

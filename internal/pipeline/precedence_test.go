@@ -216,7 +216,8 @@ func TestPrecedenceCacheKeyTwoScopedFirstWins(t *testing.T) {
 `)
 	req := &Request{Method: "GET", Host: "h", Path: "/a/x", Query: url.Values{"q": {"1"}}}
 	got := p.EvalRequest(req).CacheKey
-	want := strings.Join([]string{"h", "/a/x"}, keyTokenSep) // @a: host path (query dropped)
+	// @a (recipe 0): host path, query dropped; scoped → recipe-index prefix (F1).
+	want := strings.Join([]string{"0", "h", "/a/x"}, keyTokenSep)
 	if got != want {
 		t.Errorf("key = %q, want %q (@a wins over @all; query must be dropped)", got, want)
 	}

@@ -14,7 +14,7 @@
 // The worker is small, generic, and best-effort: anything it cannot do faithfully
 // is delegated to the Cadish server behind. The brain is 100% in the IR.
 
-import { evalRequest, evalResponse, evalDeliver, newRequest, resolveEdgeTier, cacheKeyHeaderValue, applyTransforms, resolveOnError, canonicalHeaderKey, selectedKeyCoversAllCookies, selectedDerivedStripCookies, selectedDerivedForwardCookies, cacheCredentialedMatchesReq } from "./interpreter.js";
+import { evalRequest, evalResponse, evalDeliver, newRequest, resolveEdgeTier, cacheKeyHeaderValue, applyTransforms, resolveOnError, canonicalHeaderKey, selectedKeyCoversAllCookies, selectedDerivedStripCookies, selectedDerivedForwardCookies, cacheCredentialedMatchesReq, compiledRegExp } from "./interpreter.js";
 import { resolveGeo } from "./geo.js";
 import { fetchOrigin, originURLFor } from "./origin.js";
 import { EdgeCache } from "./cache-tiers.js";
@@ -132,6 +132,8 @@ function ireqHeader(ireq, name) {
 // response is never body-transformed, mirroring the server).
 // opts.storedAt (ms since epoch) is the timestamp of when the object was stored —
 // present only on a cache HIT (fresh or stale), used to materialize `+cache_age`.
+// opts.ttlMs (ms) is the object's assigned fresh TTL, present alongside storedAt on a
+// HIT — used to materialize `+cache_ttl_remaining` (freshUntil = storedAt + ttlMs).
 async function deliver(ir, ireq, resp, cacheStatus, statusOverride, key, opts = {}) {
   const respHeader = respHeaderToObj(resp.headers);
   const dd = evalDeliver(ir, ireq, respHeader, cacheStatus);
@@ -174,6 +176,17 @@ async function deliver(ir, ireq, resp, cacheStatus, statusOverride, key, opts = 
   if (dd.cacheAgeHeader && opts.storedAt != null && (cacheStatus === "HIT" || cacheStatus === "HIT-STALE")) {
     const age = Math.floor((Date.now() - opts.storedAt) / 1000);
     if (age >= 0) headers.set(dd.cacheAgeHeader, String(age));
+  }
+  // `header +cache_ttl_remaining NAME` (debug): emit the object's REMAINING fresh TTL in
+  // whole seconds (freshUntil − now, floored at 0) on a cache HIT (fresh or stale) — the
+  // Varnish X-TTL complement to +cache_age's X-Age. Omitted on MISS/bypass (no storedAt/
+  // ttlMs) and on the HIT-STALE-ERROR salvage path (storedAt omitted), mirroring the Go
+  // server. A stale-in-grace HIT reports 0 (past freshUntil). Matches the Go formula
+  // int64((expires − now).Seconds()) with expires = storedAt + ttlMs.
+  if (dd.cacheTtlRemainingHeader && opts.storedAt != null && opts.ttlMs != null && (cacheStatus === "HIT" || cacheStatus === "HIT-STALE")) {
+    const remMs = opts.storedAt + opts.ttlMs - Date.now();
+    const rem = remMs > 0 ? Math.floor(remMs / 1000) : 0;
+    headers.set(dd.cacheTtlRemainingHeader, String(rem));
   }
   // `replace` body transform (D75): a SIZE-BOUNDED literal substitution applied
   // post-cache on delivery. Skipped for HEAD/Range/already-encoded responses, and for
@@ -259,34 +272,6 @@ function concatChunks(chunks) {
     off += c.byteLength;
   }
   return out;
-}
-
-// clientAcceptsEncoding reports whether a client's Accept-Encoding header accepts the given
-// content-coding — a faithful port of the Go server's clientAcceptsEncoding (handler.go).
-// identity (or an empty coding) is always acceptable. A coding is accepted when listed with a
-// non-zero q, or when `*` is listed with a non-zero q. An empty Accept-Encoding means the
-// client expressed no preference, which per RFC 9110 §12.5.3 means identity only — so a
-// non-identity coding is NOT accepted. Token matching is case-insensitive. The whole stored
-// Content-Encoding string is passed as `coding` (mirroring the server), so a multi-coding value
-// only matches a `*` and otherwise fails closed to a fresh origin negotiation.
-function clientAcceptsEncoding(acceptEncoding, coding) {
-  if (coding === "" || coding.toLowerCase() === "identity") return true;
-  let star = false;
-  for (const part of acceptEncoding.split(",")) {
-    let tok = part.trim();
-    let q = "1";
-    const i = tok.indexOf(";");
-    if (i >= 0) {
-      const params = tok.slice(i + 1);
-      tok = tok.slice(0, i).trim();
-      const j = params.toLowerCase().indexOf("q=");
-      if (j >= 0) q = params.slice(j + 2).trim();
-    }
-    const accepted = q !== "0" && q !== "0.0" && q !== "0.00" && q !== "0.000";
-    if (tok.toLowerCase() === coding.toLowerCase()) return accepted;
-    if (tok === "*") star = accepted;
-  }
-  return star;
 }
 
 // storeResponse returns the Response to PERSIST in the edge cache. When a `strip_cookies`
@@ -393,8 +378,13 @@ function cookieNameAllowed(name, patterns) {
   for (const p of patterns) {
     if (p === "*") return true;
     if (p.indexOf("*") >= 0) {
-      const re = new RegExp("^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
-      if (re.test(name)) return true;
+      // CAD-55 perf: compile the glob→regex ONCE via the module-scope _reCache (compiledRegExp)
+      // instead of `new RegExp` per cookie per request. filterCookieHeader calls this for every
+      // inbound cookie against every `cookie_allow` glob, so under cookie_allow the same handful
+      // of patterns were recompiled on every request. The source string is deterministic, so the
+      // cache key (source + flags) collapses all repeats to one compile for the deploy's lifetime.
+      const src = "^" + p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$";
+      if (compiledRegExp(src).test(name)) return true;
     } else if (p === name) {
       return true;
     }
@@ -439,6 +429,25 @@ function stripCookieNames(raw, stripSet) {
   return out.join("; ");
 }
 
+// applyShortCircuitHeaderOps applies the operator `{ header … }` block ops of a
+// respond/redirect short-circuit decision (CAD-3) to a Headers instance. Values
+// are compile-guaranteed literals (the Go compiler rejects templates and the
+// delivery-phase specials before they reach the IR). Location and Content-Length
+// are skipped DEFENSIVELY even though the compiler already rejects them: Location
+// is owned by the authority-guarded redirect target (open-redirect defense — an op
+// must never displace it, even from a hand-crafted IR) and Content-Length by the
+// runtime. Mirrors the Go server's applyShortCircuitHeaderOps (handler.go) exactly
+// — keep the two in lockstep.
+function applyShortCircuitHeaderOps(headers, ops) {
+  for (const op of ops || []) {
+    const name = (op.name || "").toLowerCase();
+    if (name === "location" || name === "content-length") continue;
+    if (op.op === "set") headers.set(op.name, op.value || "");
+    else if (op.op === "append") headers.append(op.name, op.value || "");
+    else if (op.op === "remove") headers.delete(op.name);
+  }
+}
+
 // handle is the testable core. deps lets tests inject { ir, cache, fetchImpl, now }.
 export async function handle(request, env, ctx, deps = {}) {
   const ir = deps.ir || globalThis.__CADISH_IR__;
@@ -469,6 +478,10 @@ export async function handle(request, env, ctx, deps = {}) {
   // cache key match the server for EVERY cookie key token — including `header:Cookie`, which
   // reads the whole Cookie header (not just `cookie:NAME`). The derived-axis inputs are KEPT
   // here (derivedKeep) so the classifier can read them; they are stripped just below.
+  // LOAD-BEARING INVARIANT: these two Cookie re-sets (here + the COOKIE-NORM strip below) are
+  // the ONLY request-field mutations handle() makes mid-decide. interpreter.js parseCookies /
+  // resolveUpstream memoize keyed on the Cookie header value BECAUSE of this. If you ever add a
+  // mid-request mutation of path/query/host or another header, invalidate/remove those memos first.
   let cookieFiltered = "";
   if (cookieAllowActive) {
     cookieFiltered = filterCookieHeader(origCookie, ir.cookieAllow || [], derivedKeep);
@@ -523,15 +536,28 @@ export async function handle(request, env, ctx, deps = {}) {
     ireq._reqHeaderOps = credOps;
   }
 
-  if (dec.synthetic) return new Response(dec.synthetic.body, { status: dec.synthetic.status });
+  if (dec.synthetic) {
+    // Base Content-Type mirrors the Go server byte-for-byte (handler.go writes
+    // "text/plain; charset=utf-8"; the bare Response constructor default differs —
+    // "text/plain;charset=UTF-8"). Set explicitly so Go and the worker emit the
+    // same bytes, and so a `{ header … }` block op overriding/removing Content-Type
+    // (CAD-3) behaves identically in both runtimes (ops run AFTER the base header).
+    const synthHeaders = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
+    applyShortCircuitHeaderOps(synthHeaders, dec.synthetic.headers);
+    return new Response(dec.synthetic.body, { status: dec.synthetic.status, headers: synthHeaders });
+  }
   if (dec.redirect) {
-    const redirectHeaders = { Location: dec.redirect.location };
+    const redirectHeaders = new Headers({ Location: dec.redirect.location });
     if (dec.redirect.noStore) {
       // The `no_store` modifier marks a personalized redirect uncacheable — mirrors the
       // Go server's Cache-Control emission (handler.go) and the original worker pattern
       // (lang-redirects.js:396-399). No shared cache or browser caches the redirect.
-      redirectHeaders["Cache-Control"] = "no-store, no-cache, must-revalidate, private";
+      redirectHeaders.set("Cache-Control", "no-store, no-cache, must-revalidate, private");
     }
+    // Operator `{ header … }` block ops (CAD-3), applied LAST — Location is skipped
+    // inside the helper (the compiler also rejects it) so an op can never displace
+    // the authority-guarded redirect target. Mirrors the Go server exactly.
+    applyShortCircuitHeaderOps(redirectHeaders, dec.redirect.headers);
     return new Response(null, { status: dec.redirect.status, headers: redirectHeaders });
   }
 
@@ -660,22 +686,14 @@ export async function handle(request, env, ctx, deps = {}) {
   }
 
   const key = dec.cacheKey;
-  const lookup = await cache.lookup(key);
-  // ENCODING GUARD (parity with the Go server's serveFromCache, handler.go ~690): the cache key
-  // does NOT partition by Accept-Encoding (Vary: Accept-Encoding is treated as covered), so a
-  // stored copy may carry a Content-Encoding the origin negotiated for a DIFFERENT client.
-  // Serving it to a client that does not accept that coding hands back an undecodable body (gzip
-  // to an identity-only client, br to a gzip-only client). When the stored coding is not
-  // acceptable, treat the lookup as a MISS so this client gets a fresh origin negotiation —
-  // never a cross-encoding serve. (identity / no Content-Encoding is always acceptable, so the
-  // common case pays one header read and nothing else.)
-  if (lookup.response) {
-    const ce = lookup.response.headers.get("Content-Encoding") || "";
-    if (ce && !clientAcceptsEncoding(request.headers.get("Accept-Encoding") || "", ce)) {
-      lookup.state = "miss";
-      lookup.response = null;
-    }
-  }
+  // ENCODING GUARD: the client's Accept-Encoding threads into EVERY cache read — the
+  // guard itself lives in the read layer (EdgeCache.lookup / EdgeCache.peek,
+  // cache-tiers.js), where a stored copy whose Content-Encoding this client cannot
+  // decode is downgraded to a miss / refused as a salvage (CAD-32 — the inline copies
+  // that used to sit here and in peekSalvage were forgotten twice; now no caller can
+  // skip the check).
+  const acceptEncoding = request.headers.get("Accept-Encoding") || "";
+  const lookup = await cache.lookup(key, { acceptEncoding });
   // CLIENT-FORCED REVALIDATION (client_cache_control) — DELIBERATE edge/server difference,
   // documented, NOT an oversight. The Go server, by default, honors a request `Cache-Control:
   // no-cache` / `max-age=0` / `Pragma: no-cache` (RFC 9111 §5.2.1.4) and revalidates with origin
@@ -692,11 +710,11 @@ export async function handle(request, env, ctx, deps = {}) {
   // ignoreClientRevalidation flag in the EdgeIR and nothing to fail closed on here.
   if (lookup.state === "fresh") {
     if (lookup.fromL2) await cache.populateL1(key, lookup.response.clone(), lookup.meta, ctx);
-    return await deliver(ir, ireq, lookup.response, "HIT", undefined, key, { storedAt: lookup.meta.storedAt });
+    return await deliver(ir, ireq, lookup.response, "HIT", undefined, key, { storedAt: lookup.meta.storedAt, ttlMs: lookup.meta.ttlMs });
   }
   if (lookup.state === "stale") {
     if (ctx) ctx.waitUntil(revalidate(ir, ireq, request, geo, credentialed, originBase, fetchImpl, cache, key, ctx));
-    return await deliver(ir, ireq, lookup.response, "HIT-STALE", undefined, key, { storedAt: lookup.meta.storedAt });
+    return await deliver(ir, ireq, lookup.response, "HIT-STALE", undefined, key, { storedAt: lookup.meta.storedAt, ttlMs: lookup.meta.ttlMs });
   }
 
   // miss → origin.
@@ -707,9 +725,7 @@ export async function handle(request, env, ctx, deps = {}) {
     // TRANSPORT failure (fetch threw — no response, status 0). This is Go's
     // transport-error branch (origin.StatusOf == 0): no status to negatively cache, so
     // the precedence is serve-stale-within-max_stale > respond on_error > bare 502.
-    const salvage = await cache.peek(key);
-    if (salvage) return await deliver(ir, ireq, salvage.response, "HIT-STALE", "HIT-STALE-ERROR", key);
-    return onErrorOr502(ir, ireq);
+    return (await deliverSalvage(ir, ireq, cache, key, request)) || onErrorOr502(ir, ireq);
   }
 
   // ORIGIN-RETURNED failure (parity with the Go server). fetch only throws on a
@@ -743,8 +759,8 @@ export async function handle(request, env, ctx, deps = {}) {
     // copy OUTRANKS storing/serving the 404 (handler.go ~728). When no salvageable copy
     // exists, fall through to the normal flow, which negatively caches + serves the 404
     // when cache_ttl marks the status cacheable.
-    const salvage = await cache.peek(key);
-    if (salvage) return await deliver(ir, ireq, salvage.response, "HIT-STALE", "HIT-STALE-ERROR", key);
+    const salvaged = await deliverSalvage(ir, ireq, cache, key, request);
+    if (salvaged) return salvaged;
   }
 
   const respHeader = respHeaderToObj(originResp.headers);
@@ -771,6 +787,21 @@ export async function handle(request, env, ctx, deps = {}) {
   return await deliver(ir, ireq, originResp, "MISS", undefined, key);
 }
 
+// deliverSalvage serves the last-good stored copy as a delivered HIT-STALE-ERROR
+// response, for the three salvage paths (transport-error stale, negative-404 max_stale,
+// handleOriginResponseError max_stale). cache.peek bounds the copy to its max_stale
+// window (D70) AND applies the read-layer ENCODING GUARD (CAD-7/CAD-32, cache-tiers.js):
+// a stored coding this client cannot decode is never salvaged, even during an outage —
+// mirroring the Go server, whose max_stale salvage runs through serveFromCache and its
+// ClientAcceptsEncoding check (handler.go ~730). Returns null when no servable copy
+// exists, so the caller falls through to its error chain (negative cache / on_error /
+// bare status / 502).
+async function deliverSalvage(ir, ireq, cache, key, request) {
+  const salvage = await cache.peek(key, { acceptEncoding: request.headers.get("Accept-Encoding") || "" });
+  if (!salvage) return null;
+  return await deliver(ir, ireq, salvage.response, "HIT-STALE", "HIT-STALE-ERROR", key);
+}
+
 // handleOriginResponseError mirrors the Go server's handleOriginError precedence for an
 // origin that RETURNED a hard-failure status (>=400 except 404/410, Go's *StatusError path):
 //   1. serve-stale-within-max_stale (cache.peek, bounded to the window) — a real (if old)
@@ -783,8 +814,8 @@ export async function handle(request, env, ctx, deps = {}) {
 // Response carries a status + body, where the Go path saw a *StatusError).
 async function handleOriginResponseError(ir, ireq, request, cache, key, originResp, ctx) {
   // 1. max_stale salvage.
-  const salvage = await cache.peek(key);
-  if (salvage) return await deliver(ir, ireq, salvage.response, "HIT-STALE", "HIT-STALE-ERROR", key);
+  const salvaged = await deliverSalvage(ir, ireq, cache, key, request);
+  if (salvaged) return salvaged;
 
   // 2. negative caching of the returned status (only when cache_ttl status <5xx> opts in).
   const respHeader = respHeaderToObj(originResp.headers);

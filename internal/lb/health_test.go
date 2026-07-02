@@ -99,16 +99,16 @@ func TestProbeFoldsOutcome(t *testing.T) {
 	d := &fakeDoer{status: 301}
 
 	// Two 301s -> up.
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
 	if !fsm.healthy() {
 		t.Fatal("expected healthy after two expect-code probes")
 	}
 
 	// Two 500s -> down.
 	d.set(500, nil)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
 	if fsm.healthy() {
 		t.Fatal("expected unhealthy after two wrong-code probes")
 	}
@@ -156,17 +156,17 @@ func TestProbeExpectClassKeepsBackendUp(t *testing.T) {
 	d := &fakeDoer{status: 200}
 
 	// A 200 then a 301 (deploy flap) — both accepted by 2xx/3xx — keeps it up.
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
 	d.set(301, nil)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
 	if !fsm.healthy() {
 		t.Fatal("expect 2xx 3xx should stay healthy across a 200→301 flap")
 	}
 
 	// A 404 is outside both classes → folds toward down.
 	d.set(404, nil)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
-	probe(context.Background(), d, "http://backend.local", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
+	probe(context.Background(), d, "http://backend.local", "", spec, &mu, fsm)
 	if fsm.healthy() {
 		t.Fatal("two 404s should mark the backend down")
 	}

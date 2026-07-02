@@ -124,6 +124,18 @@ const kvHardCapBytes int64 = 25 * 1000 * 1000
 // derives the keyed set from the recipe it selects per request — and it injects the CF geo
 // headers ONLY when UsesGeo. The version bump ensures a stale runtime (which would not
 // neutralize) is refused.
+//
+// Additive v9 fields (version NOT bumped — same discipline as Redirect.NoStore in v7):
+//   - Respond.Headers / Redirect.Headers (CAD-3): the `respond`/`redirect`
+//     `{ header … }` block — literal operator header ops (set|append|remove) the
+//     worker applies to the short-circuit Response (after the synthetic's base
+//     Content-Type, resp. after Location + the no_store Cache-Control). A stale
+//     runtime that misses them serves the short-circuit WITHOUT the operator
+//     headers — the pre-block behavior; a header-surface gap (e.g. a missing
+//     Cache-Control: no-store hint), never a wrong status/Location/body or a wrong
+//     cache decision — so the version is not bumped. Location/Content-Length can
+//     never appear in the ops (compile-rejected, runtime-skipped), preserving the
+//     open-redirect authority guard on the redirect TARGET.
 const IRVersion = 9
 
 // EdgeIR is the versioned, serializable projection of one compiled site. The JSON
@@ -193,7 +205,7 @@ type EdgeIR struct {
 	// tier plus per-scope overrides (local | distribute | skip). The worker resolves
 	// each response's tier from these. Deploy identity (account/zone/worker/routes/kv)
 	// is NOT here — it is management-plane metadata that must not ship to the public
-	// worker (the CLI reads it from pipeline.EdgeDeployConfig()).
+	// worker (the CLI reads it from pipeline.ViewDeployConfig()).
 	Edge Edge `json:"edge"`
 
 	// Delegate lists every non-edge-capable directive, with a reason, that the
@@ -340,7 +352,7 @@ type Matcher struct {
 }
 
 // SubMatcher is one term of an `all` AND-conjunction: a reference to a named matcher
-// (Ref, always resolvable — EdgeMatchers projects every named matcher) XOR'd with Negate
+// (Ref, always resolvable — ViewMatchers projects every named matcher) XOR'd with Negate
 // (`!@x`). The worker evaluates matchOne(ir.matchers[Ref]) and compares it to Negate
 // (`got == negate ⇒ fail`), the same per-term semantics the server's secTerm uses.
 type SubMatcher struct {
@@ -355,10 +367,13 @@ type SubMatcher struct {
 // Gateway matchers `all` (AND-composite) and `query` (named query-param value test) are NO
 // LONGER here — they became edge-native in v7 (both are pure functions of request data the
 // worker already parses), so they project + evaluate at the edge.
-var serverOnlyEdgeKinds = map[string]bool{
-	"upstream_healthy": true, // live upstream-pool liveness probe — lb state has no edge analogue (D49)
-	"ip":               true, // IP/CIDR ACL — resolves the trusted-proxy real client IP, no edge analogue (R02)
-}
+//
+// DERIVED from the authoritative matcher catalog (pipeline.ServerOnlyMatcherKeywords,
+// the EdgeServerOnly rows of pipeline.matcherSpecs) — CAD-59. The classification lives in
+// ONE place now: mark a matcher EdgeServerOnly in the table and it delegates here, no
+// second edit. The conformance mirror + TestServerOnlyKindsInLockstep still assert set
+// equality end-to-end, so any drift fails loudly.
+var serverOnlyEdgeKinds = pipeline.ServerOnlyMatcherKeywords()
 
 // NOTE — withdrawn "drop unsatisfiable-at-edge classify row" optimization (P2).
 // A previous (pre-release) version treated an `ip` matcher in a classify `when` row as
@@ -456,10 +471,20 @@ type Recv struct {
 }
 
 // Respond is a synthetic-response rule (`respond PATH STATUS BODY`).
+//
+// Headers is the directive's optional `{ header … }` block (CAD-3): literal
+// operator ops (set|append|remove only — never a template value or a
+// delivery-phase special, compile-guaranteed) the worker applies to the synthetic
+// Response after its base Content-Type. Additive v9 field (omitted when absent):
+// a stale runtime that misses it serves the synthetic WITHOUT the operator
+// headers — the pre-block behavior, a header-surface gap, never a wrong
+// status/body/cache decision — so the version is NOT bumped for this field
+// (same rationale as Redirect.NoStore in v7).
 type Respond struct {
-	Path   string `json:"path"`
-	Status int    `json:"status"`
-	Body   string `json:"body"`
+	Path    string     `json:"path"`
+	Status  int        `json:"status"`
+	Body    string     `json:"body"`
+	Headers []HeaderOp `json:"headers,omitempty"`
 }
 
 // Redirect is a computed 3xx. Regex and/or Scope select: the combined scope+regex
@@ -479,6 +504,14 @@ type Redirect struct {
 	// Additive v7 field (omitted when false — a stale runtime that misses it simply
 	// sends no Cache-Control header, which is the pre-modifier behavior).
 	NoStore bool `json:"noStore,omitempty"`
+	// Headers is the directive's optional `{ header … }` block (CAD-3): literal
+	// operator ops the worker applies to the 3xx Response AFTER Location and the
+	// no_store Cache-Control. Location/Content-Length never appear (the compiler
+	// rejects them; the runtime ALSO skips them defensively, preserving the
+	// open-redirect authority guard on the TARGET). Additive v9 field: a stale
+	// runtime that misses it omits the operator headers (a header-surface gap,
+	// never a wrong Location/status), so the version is NOT bumped for this field.
+	Headers []HeaderOp `json:"headers,omitempty"`
 }
 
 // Purge is a purge guard scope. NOTE: as of D34 every `purge` directive is
@@ -710,6 +743,14 @@ type Deliver struct {
 	// header (the pre-directive behavior — observability gap, not a correctness
 	// regression), so IRVersion stays 7.
 	CacheAgeHeader string `json:"cacheAgeHeader,omitempty"`
+	// CacheTTLRemainingHeader is the `header +cache_ttl_remaining NAME` target header
+	// name (""=none). The worker emits the object's remaining fresh TTL in whole seconds
+	// on a cache HIT (fresh or stale), computed as Math.floor((storedAt + ttlMs − now) /
+	// 1000) floored at 0 — the Varnish X-TTL complement to CacheAgeHeader's X-Age.
+	// OMITTED on MISS/bypass. Additive field (omitempty): a stale runtime ignoring it
+	// simply omits the header (observability gap, not a correctness regression), so
+	// IRVersion is unchanged.
+	CacheTTLRemainingHeader string `json:"cacheTtlRemainingHeader,omitempty"`
 }
 
 // Edge is the edge cache policy block: per-scope tier policies + a default tier
@@ -850,21 +891,21 @@ type DelegatedItem struct {
 func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	ir := EdgeIR{
 		IRVersion:      IRVersion,
-		Site:           Site{Hosts: p.EdgeHosts(), RedirectHosts: p.EdgeRedirectHosts(), CanonicalHost: p.EdgeCanonicalHost()},
-		Upstream:       Upstream{To: p.EdgeDefaultUpstream()},
-		Matchers:       projectMatchers(p.EdgeMatchers()),
+		Site:           Site{Hosts: p.ViewHosts(), RedirectHosts: p.ViewRedirectHosts(), CanonicalHost: p.ViewCanonicalHost()},
+		Upstream:       Upstream{To: p.ViewDefaultUpstream()},
+		Matchers:       projectMatchers(p.ViewMatchers()),
 		Edge:           projectEdge(p),
-		CacheUnsafe:    p.EdgeCacheUnsafe(),
-		KeyHeaderNames: p.EdgeKeyHeaderNames(),
+		CacheUnsafe:    p.ViewCacheUnsafe(),
+		KeyHeaderNames: p.ViewKeyHeaderNames(),
 		UsesGeo:        p.UsesGeoToken(),
 	}
-	if patterns, ok := p.EdgeCookieAllow(); ok {
+	if patterns, ok := p.ViewCookieAllow(); ok {
 		ir.CookieAllow, ir.CookieAllowSet = patterns, true
 	}
 	var rep CoverageReport
 
 	// classifiers / normalizers / tenant.
-	if cls := p.EdgeClassifiers(); len(cls) > 0 {
+	if cls := p.ViewClassifiers(); len(cls) > 0 {
 		ir.Classifiers = make(map[string]Classifier, len(cls))
 		// BUG-2: merge the matchers synthesized for inline (unnamed) matchers in `when` rows
 		// into the matcher map FIRST, under the synthetic names already placed in the rows'
@@ -891,13 +932,13 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 			ir.Classifiers[name] = Classifier{Rows: rows, Default: c.Default, DerivesFrom: c.DerivesFrom, DerivesForward: c.DerivesForward}
 		}
 	}
-	if norms := p.EdgeNormalizers(); len(norms) > 0 {
+	if norms := p.ViewNormalizers(); len(norms) > 0 {
 		ir.Normalizers = make(map[string]Normalizer, len(norms))
 		for name, n := range norms {
 			ir.Normalizers[name] = Normalizer{Source: n.Source, SourceName: n.SourceName, Map: n.Map, Default: n.Default}
 		}
 	}
-	if tr, ok := p.EdgeTenantResolver(); ok {
+	if tr, ok := p.ViewTenantResolver(); ok {
 		rules := make([]TenantMap, 0, len(tr.Rules))
 		for _, r := range tr.Rules {
 			rules = append(rules, TenantMap{Pattern: r.Pattern, Name: r.Name})
@@ -908,7 +949,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// {device} UA classifier (D70): projected only when the cache key uses the {device}
 	// token, so a site that never keys on device ships no ruleset (zero-cost-when-unused).
 	// The worker classifies the User-Agent natively from this ruleset — no header crutch.
-	if dc, ok := p.EdgeDeviceClassifier(); ok {
+	if dc, ok := p.DeviceClassifierView(); ok {
 		d := &DeviceClassifier{Default: dc.Default}
 		for _, r := range dc.Rules {
 			d.Rules = append(d.Rules, DeviceRule{Class: r.Class, Substrings: r.Substrings, Exclude: r.Exclude})
@@ -1003,7 +1044,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// appended once below). The edge then over-passes (caches less) but never caches
 	// wrong. Findings 2 & 3.
 	failOpenPass := false
-	for _, sc := range p.EdgePassRules() {
+	for _, sc := range p.ViewPassRules() {
 		s := projectScope(sc)
 		if fc, _ := directiveScopeOrTokensFailClosed(s, nil, ir.Matchers, clsFC); fc {
 			// The pass scope fails closed at the edge: without protection the edge would NOT
@@ -1027,7 +1068,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// Cadish server behind, which has the full matcher set — and bump ForcedPass so `cadish
 	// edge build` fails loud (non-zero). A translatable scope is projected so the worker
 	// applies the identical origin-authoritative precedence.
-	for _, sc := range p.EdgeCredentialedRules() {
+	for _, sc := range p.ViewCredentialedRules() {
 		s := projectScope(sc)
 		if fc, _ := directiveScopeOrTokensFailClosed(s, nil, ir.Matchers, clsFC); fc {
 			failOpenPass = true
@@ -1038,15 +1079,15 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 		ir.CacheCredentialed = append(ir.CacheCredentialed, s)
 		rep.EdgeNative++
 	}
-	for _, r := range p.EdgeRespondRules() {
-		ir.Recv.Respond = append(ir.Recv.Respond, Respond{Path: r.Path, Status: r.Status, Body: r.Body})
+	for _, r := range p.ViewRespondRules() {
+		ir.Recv.Respond = append(ir.Recv.Respond, Respond{Path: r.Path, Status: r.Status, Body: r.Body, Headers: projectHeaderOps(r.Headers)})
 		rep.EdgeNative++
 	}
 	// E2: the scoped `respond @scope STATUS BODY` form (e.g. an ingress terminal
 	// no-match 404, or `respond @down 200 "OK"`) is NOT an exact-path edge respond, so
-	// EdgeRespondRules skips it. Record one Delegate per skipped rule so it stays in the
+	// ViewRespondRules skips it. Record one Delegate per skipped rule so it stays in the
 	// coverage report and trips `-strict` — never silently dropped from the IR.
-	for i := 0; i < p.EdgeScopedRespondCount(); i++ {
+	for i := 0; i < p.ViewScopedRespondCount(); i++ {
 		d := Delegated{Directive: "respond", Reason: "a scoped `respond @scope STATUS BODY` matches on a request-matcher conjunction, not an exact path; the edge IR models only exact-path responds, so it runs on the Cadish server behind (the edge defers to origin for the uncovered path)"}
 		ir.Delegate = append(ir.Delegate, d)
 		addDelegate(&rep, d)
@@ -1057,14 +1098,14 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// rule runs on the server behind, the edge must NOT terminally answer a request
 	// whose true first match is that delegated rule — it would silently wrong-redirect.
 	redirectDelegated := false
-	for _, r := range p.EdgeRedirectRules() {
+	for _, r := range p.ViewRedirectRules() {
 		if redirectDelegated {
 			d := Delegated{Directive: "redirect", Reason: "a preceding redirect rule is delegated to the Cadish server behind; to preserve `redirect` first-match-wins semantics this later rule is also delegated, so the edge never terminally answers a request whose true first match runs on the server (additive-tier limitation)"}
 			ir.Delegate = append(ir.Delegate, d)
 			addDelegate(&rep, d)
 			continue
 		}
-		er := Redirect{Status: r.Status, Target: r.Target, NoStore: r.NoStore}
+		er := Redirect{Status: r.Status, Target: r.Target, NoStore: r.NoStore, Headers: projectHeaderOps(r.Headers)}
 		// Scope selector (scope-only or the combined scope+regex form).
 		if r.HasScope {
 			s := projectScope(r.Scope)
@@ -1135,7 +1176,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 			"SECURITY: this site's allow/deny/block/rate_limit rules are NOT enforced at the edge — the worker has no security gate. Enforce them with Cloudflare's own security layer (WAF/firewall rules) in front of the worker, or the ACL is a no-op for all edge-served traffic. `cadish edge build -strict` fails while a security gate is present.")
 	}
 	guardMatcherNames := map[string]bool{}
-	for _, r := range p.EdgePurgeRules() {
+	for _, r := range p.ViewPurgeRules() {
 		reason := "purge auth guards compare a SECRET token (the purge token, D12) that must never ship to a public edge worker; delegated to the Cadish server behind, which holds the secret and does the constant-time compare"
 		if isRegexBan(r.RegexToken) {
 			reason = "regex BAN purge (cache-wide eviction) is not edge-expressible, and its auth guard compares a SECRET token that must never ship to a public edge worker; delegated to the Cadish server behind"
@@ -1159,7 +1200,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 			ir.Matchers[name] = redactMatcher(m)
 		}
 	}
-	for _, r := range p.EdgeRouteRules() {
+	for _, r := range p.ViewRouteRules() {
 		s := projectScope(r.Scope)
 		// AUDIT (same fail-closed class as the findings): `route @scope upstream` is
 		// first-match-wins (resolveUpstream). A route whose SCOPE fails closed at the edge
@@ -1180,7 +1221,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 		ir.Recv.Route = append(ir.Recv.Route, Route{Scope: s, Upstream: r.Upstream})
 		rep.EdgeNative++
 	}
-	for _, h := range p.EdgeReqHeaderRules() {
+	for _, h := range p.ViewReqHeaderRules() {
 		ir.Recv.HeaderReq = append(ir.Recv.HeaderReq, projectHeader(h))
 		rep.EdgeNative++
 	}
@@ -1189,8 +1230,8 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// (not carried on the token), so surface it in Arg — otherwise the JS interpreter
 	// has no cookie name to read and the edge cache key silently diverges from the
 	// server's. Other tokens carry their own Arg/Ref/Allow.
-	stickyCookie := p.EdgeStickyCookie()
-	projectToken := func(tk pipeline.EdgeKeyToken) KeyToken {
+	stickyCookie := p.ViewStickyCookie()
+	projectToken := func(tk pipeline.KeyTokenView) KeyToken {
 		kt := KeyToken{Kind: tk.Kind, Arg: tk.Arg, Ref: tk.Ref, Allow: tk.Allow, Deny: tk.Deny}
 		if tk.Kind == "sticky" {
 			kt.Arg = stickyCookie
@@ -1200,7 +1241,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// Catch-all (default/unscoped) recipe: kept as Key.Tokens for backward compatibility
 	// and as the worker's fallback when there are no scoped recipes.
 	var defaultKeyTokens []KeyToken // nil-preserving (an empty cache_key marshals to null, as before)
-	for _, tk := range p.EdgeKeyTokens() {
+	for _, tk := range p.ViewKeyTokens() {
 		defaultKeyTokens = append(defaultKeyTokens, projectToken(tk))
 	}
 	// Finding 2: if the default recipe reads a `classify {C}` TOKEN whose classifier the
@@ -1221,7 +1262,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// delegated. Each selector here is request-phase (compile rejects response-phase),
 	// so every matcher it references is already projected for the worker. A
 	// single-unscoped-recipe site projects one Always recipe identical to Key.Tokens.
-	for _, rc := range p.EdgeKeyRecipes() {
+	for _, rc := range p.ViewKeyRecipes() {
 		kr := KeyRecipe{Selector: projectScope(rc.Selector)}
 		for _, tk := range rc.Tokens {
 			kr.Tokens = append(kr.Tokens, projectToken(tk))
@@ -1248,7 +1289,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	rep.EdgeNative++ // the cache_key (incl. all scoped recipes) as one edge-native directive
 
 	// RESPONSE/store.
-	for _, r := range p.EdgeTTLRules() {
+	for _, r := range p.ViewTTLRules() {
 		// Finding 2: a SCOPED cache_ttl rule whose scope references a matcher the edge fails
 		// closed on never matches at the edge, so the edge silently falls through to the
 		// `default` rule — caching the path with a DIFFERENT (typically longer) TTL than the
@@ -1270,7 +1311,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 		ir.Response.TTL = append(ir.Response.TTL, t)
 		rep.EdgeNative++
 	}
-	for _, r := range p.EdgeStorageRules() {
+	for _, r := range p.ViewStorageRules() {
 		// Finding 2: like cache_ttl, a SCOPED storage rule whose scope fails closed at the
 		// edge silently falls through to the `default` tier — storing the path in a
 		// different tier than the server's scoped rule intended. Do not emit it; fail OPEN
@@ -1298,7 +1339,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// Cadish server behind. All three tiers fail open identically — mirroring `storage`, which
 	// already fails open on ANY scoped tier it cannot evaluate (an unevaluatable scope is just
 	// as unsafe for `local`/`distribute` mis-tiering as it is for `skip`).
-	for _, pol := range p.EdgeTierPolicies() {
+	for _, pol := range p.ViewTierPolicies() {
 		s := projectScope(pol.Scope)
 		if fc, _ := directiveScopeOrTokensFailClosed(s, nil, ir.Matchers, clsFC); fc {
 			failOpenPass = true
@@ -1309,11 +1350,11 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 		ir.Edge.Policies = append(ir.Edge.Policies, EdgePolicy{Scope: s, Tier: pol.Tier})
 	}
 
-	for _, sc := range p.EdgeStripRules() {
+	for _, sc := range p.ViewStripRules() {
 		ir.Response.StripCookies = append(ir.Response.StripCookies, projectScope(sc))
 		rep.EdgeNative++
 	}
-	if c, ok := p.EdgeCORSRule(); ok {
+	if c, ok := p.ViewCORSRule(); ok {
 		ir.Response.CORS = &CORS{
 			Scope:           projectScope(c.Scope),
 			AllowAllOrigins: c.AllowAllOrigins,
@@ -1326,7 +1367,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 
 	// DELIVER. Response-phase header ops live in headerResp; the cache-status target
 	// is surfaced separately for the worker's X-Cache write.
-	for _, h := range p.EdgeRespHeaderRules() {
+	for _, h := range p.ViewRespHeaderRules() {
 		ir.Response.HeaderResp = append(ir.Response.HeaderResp, projectHeader(h))
 		rep.EdgeNative++
 		for _, op := range h.Ops {
@@ -1340,6 +1381,9 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 			if op.Op == "cache_age" {
 				ir.Deliver.CacheAgeHeader = op.Name
 			}
+			if op.Op == "cache_ttl_remaining" {
+				ir.Deliver.CacheTTLRemainingHeader = op.Name
+			}
 		}
 	}
 
@@ -1351,12 +1395,12 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// streams a large body untransformed — that over-cap/streaming case remains a
 	// permanent server-only non-goal (docs/edge.md). So there is no `replace` delegation
 	// anymore; the over-cap path is a runtime pass-through, not a coverage gap.
-	if trs := p.EdgeTransformRules(); len(trs) > 0 {
+	if trs := p.ViewTransformRules(); len(trs) > 0 {
 		for _, tr := range trs {
 			ir.Response.Transforms = append(ir.Response.Transforms, Transform{Scope: projectScope(tr.Scope), Old: tr.Old, New: tr.New})
 			rep.EdgeNative++
 		}
-		ir.Response.TransformMaxBytes = pipeline.EdgeTransformMaxBytes
+		ir.Response.TransformMaxBytes = pipeline.TransformMaxBytesView
 	}
 
 	// `respond on_error` is EDGE-NATIVE for the outage path (D76): project the ordered
@@ -1364,7 +1408,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// configured synthetic on an origin HARD-failure with no servable cached object —
 	// instead of a bare 502 — mirroring the server precedence (serve-stale-within-grace/
 	// max_stale > cacheable negative cache > respond on_error > 502). No delegation.
-	for _, r := range p.EdgeOnErrorRules() {
+	for _, r := range p.ViewOnErrorRules() {
 		ir.Response.OnError = append(ir.Response.OnError, OnError{
 			Scope:       projectScope(r.Scope),
 			Status:      r.Status,
@@ -1378,14 +1422,14 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// projected to a native edge behavior. Record them as delegated so the coverage
 	// report and `--strict` surface them — the projector's "never silently dropped"
 	// contract (edgeir.go top). They run on the Cadish server the worker fronts.
-	for _, sc := range p.EdgeRewriteScopes() {
+	for _, sc := range p.ViewRewriteScopes() {
 		d := Delegated{Directive: "rewrite", Reason: "origin-request URL rewrite (rewrite) is not edge-native in v1; the Cadish server behind applies it before the origin fetch"}
 		s := projectScope(sc)
 		d.Scope = &s
 		ir.Delegate = append(ir.Delegate, d)
 		addDelegate(&rep, d)
 	}
-	if p.EdgeHasEncode() {
+	if p.ViewHasEncode() {
 		d := Delegated{Directive: "encode", Reason: "on-the-fly response compression (encode) is not edge-native in v1; Cloudflare compresses at its own edge and the Cadish server applies encode for origin fetches"}
 		ir.Delegate = append(ir.Delegate, d)
 		addDelegate(&rep, d)
@@ -1394,7 +1438,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// connection-upgrade (WebSocket) tunnel to the origin, which a stateless edge
 	// worker cannot hold open. Record one Delegate per rule so it surfaces in the
 	// coverage report and trips `--strict` — never silently dropped.
-	for _, sc := range p.EdgeUpgradeScopes() {
+	for _, sc := range p.ViewUpgradeScopes() {
 		d := Delegated{Directive: "upgrade", Reason: "a connection-upgrade (WebSocket / Connection: Upgrade) passthrough tunnel is a live, hijacked bidirectional connection the Cadish server holds open; an edge worker cannot host it, so an upgrade route runs on the Cadish server behind"}
 		s := projectScope(sc)
 		d.Scope = &s
@@ -1481,7 +1525,7 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	// explicit set always; dedup/collapse the union (an explicit `/v3*` subsumes an auto
 	// `/v3/x*` and vice-versa) so the deploy plane gets one clean carve-out set.
 	var auto []string
-	if p.EdgeBypassPasses() {
+	if p.ViewBypassPasses() {
 		auto = excludable
 	}
 	ir.RouteExclusions = mergeRouteExclusions(auto, explicit)
@@ -1489,18 +1533,26 @@ func Project(p *pipeline.Pipeline) (EdgeIR, CoverageReport, error) {
 	return ir, rep, nil
 }
 
-// redactMatcher strips the literal VALUES from a header/cookie/set_cookie matcher
-// (a purge-guard secret) while keeping its kind/name for the coverage report. Other
-// matcher kinds are returned unchanged.
+// redactMatcher strips EVERY literal-bearing field from a purge-guard matcher so no
+// secret it compares can ship in the public edge IR (F4). The prior version cleared only
+// Values/CookieNames — a `purge when header_regex X-Purge-Token ^SECRET$` guard leaked the
+// token verbatim in the matcher's Regex field (Redacted was set UNCONDITIONALLY, so the
+// exposure scan skipped it too). We keep ONLY Kind (for the coverage report), Name (the
+// header/cookie name, not the secret), and the structural fail-closed flags (ServerOnly/
+// RegexUntranslatable/failsClosed carry no literal and must survive so a shared matcher's
+// fail-closed detection still works); every value/pattern/regex/token field is nil'd.
 func redactMatcher(m Matcher) Matcher {
-	switch m.Kind {
-	case "header", "cookie":
-		m.Values = nil
-	case "set_cookie":
-		m.CookieNames = nil
+	return Matcher{
+		Kind: m.Kind,
+		Name: m.Name,
+		// Structural, non-literal flags preserved so a matcher reachable from a non-purge
+		// directive still fails closed at the edge (they name no secret).
+		ServerOnly:          m.ServerOnly,
+		RegexUntranslatable: m.RegexUntranslatable,
+		ResponsePhase:       m.ResponsePhase,
+		failsClosed:         m.failsClosed,
+		Redacted:            true,
 	}
-	m.Redacted = true
-	return m
 }
 
 // redactScope redacts every inline (anonymous) matcher value in a scope. Named refs
@@ -1542,7 +1594,7 @@ func valueExposureWarnings(ir EdgeIR) []string {
 			}
 		case "cookie_json":
 			// cookie_json projects its literal match value(s) into the IR exactly like
-			// `cookie` does (edgeview.go) — a `cookie_json sessionCookie auth.token
+			// `cookie` does (view.go) — a `cookie_json sessionCookie auth.token
 			// <SECRET>` would otherwise ship the secret without the heads-up its `cookie`
 			// equivalent gets. Give it the same advisory (Finding D).
 			if len(m.Values) > 0 {
@@ -1653,10 +1705,20 @@ func envValueExposureWarnings(ir EdgeIR) []string {
 		if exposed(rs.Body) {
 			warns = append(warns, "respond body ships an environment-expanded value in the IR to the public edge — confirm it is not a secret")
 		}
+		for _, op := range rs.Headers {
+			if exposed(op.Value) {
+				warns = append(warns, "respond header op `"+op.Op+" "+op.Name+"` ships an environment-expanded value in the IR to the public edge — confirm it is not a secret")
+			}
+		}
 	}
 	for _, r := range ir.Recv.Redirect {
 		if exposed(r.Target) {
 			warns = append(warns, "redirect target ships an environment-expanded value in the IR to the public edge — confirm it is not a secret")
+		}
+		for _, op := range r.Headers {
+			if exposed(op.Value) {
+				warns = append(warns, "redirect header op `"+op.Op+" "+op.Name+"` ships an environment-expanded value in the IR to the public edge — confirm it is not a secret")
+			}
 		}
 	}
 	keyTokenWarns := func(tks []KeyToken) {
@@ -1669,6 +1731,38 @@ func envValueExposureWarnings(ir EdgeIR) []string {
 	keyTokenWarns(ir.Key.Tokens)
 	for _, rc := range ir.Key.Recipes {
 		keyTokenWarns(rc.Tokens)
+	}
+	// MATCHER-BORNE secrets (F4 defense-in-depth): a `{$VAR}` can expand inside a matcher
+	// pattern/value — a `header_regex X-Tok ^{$SECRET}$` gate, a `path /{$PREFIX}/*`, a
+	// `header X-Tok {$SECRET}` value. redactMatcher nulls a PURGE guard's fields, but a
+	// NON-purge matcher still ships its literal; scan them against the env secrets so
+	// `-strict`/deploy is no longer blind to a matcher-borne env secret. A redacted matcher
+	// has these fields nil'd, so it never re-flags here. Only an actual env-value match fires
+	// (no false positive on an ordinary pattern). Sorted for deterministic output.
+	mnames := make([]string, 0, len(ir.Matchers))
+	for name := range ir.Matchers {
+		mnames = append(mnames, name)
+	}
+	sort.Strings(mnames)
+	for _, name := range mnames {
+		m := ir.Matchers[name]
+		hit := exposed(m.Regex) || exposed(m.Name) || exposed(m.ClassifyValue) || exposed(m.JSONPath)
+		if !hit {
+			for _, group := range [][]string{m.Patterns, m.Values, m.CookieNames, m.GeoValues, m.QueryNames} {
+				for _, v := range group {
+					if exposed(v) {
+						hit = true
+						break
+					}
+				}
+				if hit {
+					break
+				}
+			}
+		}
+		if hit {
+			warns = append(warns, "matcher @"+name+" ("+m.Kind+") ships an environment-expanded value in the IR to the public edge — confirm it is not a secret (a `{$VAR}` expands whether quoted or not; keep secrets out of edge-projected matchers)")
+		}
 	}
 	return warns
 }
@@ -1683,7 +1777,7 @@ func addDelegate(rep *CoverageReport, d Delegated) {
 // empty token is a single-key purge.
 func isRegexBan(token string) bool { return token != "" }
 
-func projectMatchers(in map[string]pipeline.EdgeMatcher) map[string]Matcher {
+func projectMatchers(in map[string]pipeline.MatcherView) map[string]Matcher {
 	out := make(map[string]Matcher, len(in))
 	for name, m := range in {
 		out[name] = projectMatcher(m)
@@ -1691,7 +1785,7 @@ func projectMatchers(in map[string]pipeline.EdgeMatcher) map[string]Matcher {
 	return out
 }
 
-func projectMatcher(m pipeline.EdgeMatcher) Matcher {
+func projectMatcher(m pipeline.MatcherView) Matcher {
 	out := Matcher{
 		Kind:               m.Kind,
 		Patterns:           m.Patterns,
@@ -1744,7 +1838,7 @@ func projectMatcher(m pipeline.EdgeMatcher) Matcher {
 	return out
 }
 
-func projectScope(s pipeline.EdgeScope) Scope {
+func projectScope(s pipeline.ScopeView) Scope {
 	out := Scope{Always: s.Always, Names: s.Names}
 	for _, m := range s.Inline {
 		out.Inline = append(out.Inline, projectMatcher(m))
@@ -1910,7 +2004,9 @@ func classifierRowsFailClosed(c Classifier, matchers map[string]Matcher, fc map[
 	return false
 }
 
-func projectHeader(h pipeline.EdgeHeaderRule) Header {
+func projectHeader(h pipeline.HeaderRuleView) Header {
+	// NOTE: Ops is built inline (not via projectHeaderOps) because Header.Ops has no
+	// omitempty — a nil would marshal `null` where the contract has always been `[]`.
 	ops := make([]HeaderOp, 0, len(h.Ops))
 	for _, op := range h.Ops {
 		ops = append(ops, HeaderOp{Op: op.Op, Name: op.Name, Value: op.Value, ValueIsTmpl: op.ValueIsTmpl})
@@ -1918,7 +2014,21 @@ func projectHeader(h pipeline.EdgeHeaderRule) Header {
 	return Header{Scope: projectScope(h.Scope), Ops: ops}
 }
 
-func projectTTL(r pipeline.EdgeTTL) TTL {
+// projectHeaderOps converts a neutral edge-view op list to the IR shape. nil-in
+// nil-out so a respond/redirect without a `{ header … }` block (CAD-3) serializes
+// byte-identically to the pre-block IR (headers omitted via omitempty).
+func projectHeaderOps(src []pipeline.HeaderOpView) []HeaderOp {
+	if len(src) == 0 {
+		return nil
+	}
+	ops := make([]HeaderOp, 0, len(src))
+	for _, op := range src {
+		ops = append(ops, HeaderOp{Op: op.Op, Name: op.Name, Value: op.Value, ValueIsTmpl: op.ValueIsTmpl})
+	}
+	return ops
+}
+
+func projectTTL(r pipeline.TTLView) TTL {
 	t := TTL{SelKind: r.SelKind, Codes: r.Codes, IsHFM: r.IsHFM, FromHeader: r.FromHeader,
 		GraceFromHeader: r.GraceFromHeader, MaxStaleFromHeader: r.MaxStaleFromHeader,
 		StripHeaders: r.StripHeaders}
@@ -1952,7 +2062,7 @@ func projectTTL(r pipeline.EdgeTTL) TTL {
 // projectEdge projects the `edge {}` block's default tier + KV guardrails into the
 // worker IR. Deploy identity (account/zone/worker/routes/kv) is intentionally NOT
 // projected here — it is management-plane metadata that must not ship to the public
-// worker; the CLI reads it from pipeline.EdgeDeployConfig() directly. With no `edge {}`
+// worker; the CLI reads it from pipeline.ViewDeployConfig() directly. With no `edge {}`
 // block, Default is "local" and there are no policies (the prior stub behavior).
 //
 // The per-scope `local | distribute | skip @scope` tier POLICIES are intentionally NOT
@@ -1961,8 +2071,8 @@ func projectTTL(r pipeline.EdgeTTL) TTL {
 // the classifier fail-closed fixpoint (clsFC) — both computed later in Project. The
 // gated policy projection therefore lives inline in Project (mirroring `storage`).
 func projectEdge(p *pipeline.Pipeline) Edge {
-	e := Edge{Default: p.EdgeDefaultTier()}
-	if d, ok := p.EdgeKVTTL(); ok {
+	e := Edge{Default: p.ViewDefaultTier()}
+	if d, ok := p.ViewKVTTL(); ok {
 		// KV's expirationTtl is whole seconds; round up so a sub-second cap still
 		// keeps the entry for at least the requested window (the 60s KV floor is
 		// applied in the runtime, not here, so the cap stays honest in the IR).
@@ -1972,11 +2082,11 @@ func projectEdge(p *pipeline.Pipeline) Edge {
 		}
 		e.KVTTLSeconds = secs
 	}
-	e.KVMaxBytes = p.EdgeKVMaxBytes()
+	e.KVMaxBytes = p.ViewKVMaxBytes()
 	return e
 }
 
-func projectStorage(r pipeline.EdgeStorage) Storage {
+func projectStorage(r pipeline.StorageView) Storage {
 	s := Storage{SelKind: r.SelKind, Codes: r.Codes, Tier: r.Tier}
 	if r.SelKind == "scope" {
 		sc := projectScope(r.Scope)

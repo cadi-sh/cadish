@@ -3,9 +3,11 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -23,8 +25,10 @@ type Options struct {
 	SyncTimeout time.Duration
 }
 
-// Client wraps a clientset and a SharedInformerFactory over EndpointSlices,
-// exposing a warm EndpointCache and an event-poke fan-out.
+// Client wraps a clientset and a SharedInformerFactory over EndpointSlices and
+// Services, exposing a warm EndpointCache and an event-poke fan-out. (The Service
+// informer exists to translate a numeric port reference to a multi-port Service into
+// the right EndpointSlice port, which slices key by NAME only — CAD-11.)
 type Client struct {
 	cs      kubernetes.Interface
 	factory informers.SharedInformerFactory
@@ -90,7 +94,8 @@ func NewClientWithInterface(cs kubernetes.Interface, opts Options) *Client {
 	f := informers.NewSharedInformerFactory(cs, 0) // resync 0 ⇒ event-driven only
 	c := &Client{cs: cs, factory: f, timeout: to, stop: make(chan struct{})}
 	c.cache = &EndpointCache{
-		slices: f.Discovery().V1().EndpointSlices().Lister(),
+		slices:   f.Discovery().V1().EndpointSlices().Lister(),
+		services: f.Core().V1().Services().Lister(),
 	}
 	return c
 }
@@ -154,6 +159,25 @@ func (c *Client) start(ctx context.Context) error {
 		UpdateFunc: func(_, o any) { c.onSlice(o) },
 		DeleteFunc: func(o any) { c.onSlice(o) },
 	})
+	// Service events must also poke re-resolution: a numeric reference to a multi-port
+	// Service resolves THROUGH the Service spec (port number → name, CAD-11), so a port
+	// add/rename/renumber changes the answer even when the slices did not move. Updates
+	// that leave spec.Ports unchanged (status churn, annotations, LB address writes)
+	// are filtered out — only the ports affect resolution; selector changes surface as
+	// EndpointSlice events anyway.
+	svcInformer := c.factory.Core().V1().Services().Informer()
+	_, _ = svcInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(o any) { c.onService(o) },
+		UpdateFunc: func(oldO, newO any) {
+			oldS, okOld := oldO.(*corev1.Service)
+			newS, okNew := newO.(*corev1.Service)
+			if okOld && okNew && reflect.DeepEqual(oldS.Spec.Ports, newS.Spec.Ports) {
+				return
+			}
+			c.onService(newO)
+		},
+		DeleteFunc: func(o any) { c.onService(o) },
+	})
 
 	go func() {
 		<-ctx.Done()
@@ -167,7 +191,7 @@ func (c *Client) start(ctx context.Context) error {
 	for typ, ok := range synced {
 		if !ok {
 			return fmt.Errorf("k8s: informer cache for %v failed to sync within %s "+
-				"(check RBAC: get/list/watch on endpointslices — see deploy/k8s/rbac-resolver.yaml)", typ, c.timeout)
+				"(check RBAC: get/list/watch on endpointslices AND services — see deploy/k8s/rbac-resolver.yaml)", typ, c.timeout)
 		}
 	}
 	return nil
@@ -191,6 +215,22 @@ func (c *Client) onSlice(o any) {
 		return
 	}
 	c.fire(s.Namespace, svc)
+}
+
+func (c *Client) onService(o any) {
+	s, ok := o.(*corev1.Service)
+	if !ok {
+		// tombstone on delete
+		if tomb, ok := o.(cache.DeletedFinalStateUnknown); ok {
+			s, ok = tomb.Obj.(*corev1.Service)
+			if !ok {
+				return
+			}
+		} else {
+			return
+		}
+	}
+	c.fire(s.Namespace, s.Name)
 }
 
 // Cache returns the warm endpoint cache.

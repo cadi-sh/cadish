@@ -20,19 +20,20 @@ func TestScopedCacheKeyFirstMatch(t *testing.T) {
 `)
 	q := url.Values{"utm_source": {"mailing"}, "page": {"2"}}
 
-	// SSR request: query stripped -> key is host + path only.
+	// SSR request: query stripped -> key is host + path only. Scoped (>1 recipe), so the
+	// key is prefixed with the selected recipe's source-order index (F1): @ssr is recipe 0.
 	ssr := &Request{Method: "GET", Host: "example.com", Path: "/list", Query: q,
 		Header: http.Header{"X-Is-Ssr-Url": {"true"}}}
 	got := p.EvalRequest(ssr).CacheKey
-	want := strings.Join([]string{"example.com", "/list"}, keyTokenSep)
+	want := strings.Join([]string{"0", "example.com", "/list"}, keyTokenSep)
 	if got != want {
 		t.Errorf("SSR key = %q, want %q (query must be stripped)", got, want)
 	}
 
-	// PHP request (no SSR header): full query kept via `url`.
+	// PHP request (no SSR header): full query kept via `url`. The default recipe is recipe 1.
 	php := &Request{Method: "GET", Host: "example.com", Path: "/list", Query: q}
 	got = p.EvalRequest(php).CacheKey
-	want = strings.Join([]string{"example.com", "/list?page=2&utm_source=mailing"}, keyTokenSep)
+	want = strings.Join([]string{"1", "example.com", "/list?page=2&utm_source=mailing"}, keyTokenSep)
 	if got != want {
 		t.Errorf("PHP key = %q, want %q (full query kept)", got, want)
 	}
@@ -56,7 +57,8 @@ func TestScopedCacheKeyOrderWins(t *testing.T) {
 `)
 	r := &Request{Method: "GET", Host: "h", Path: "/home", Query: url.Values{"x": {"1"}}}
 	got := p.EvalRequest(r).CacheKey
-	want := strings.Join([]string{"h", "/home"}, keyTokenSep) // @home wins, query stripped
+	// @home wins (recipe 0), query stripped; scoped → recipe-index prefix (F1).
+	want := strings.Join([]string{"0", "h", "/home"}, keyTokenSep)
 	if got != want {
 		t.Errorf("key = %q, want %q (@home should win over @any)", got, want)
 	}
@@ -73,7 +75,8 @@ func TestScopedCacheKeyDefaultFallback(t *testing.T) {
 `)
 	r := &Request{Method: "GET", Host: "h", Path: "/page", Header: http.Header{"Accept": {"application/json"}}}
 	got := p.EvalRequest(r).CacheKey
-	want := strings.Join([]string{"h", "/page"}, keyTokenSep) // default: no Accept in key
+	// default recipe (recipe 1): no Accept in key; scoped → recipe-index prefix (F1).
+	want := strings.Join([]string{"1", "h", "/page"}, keyTokenSep)
 	if got != want {
 		t.Errorf("key = %q, want %q (default recipe, Accept excluded)", got, want)
 	}

@@ -55,16 +55,22 @@ func TestRAMTier_PutGet(t *testing.T) {
 }
 
 func TestRAMTier_LRUEviction(t *testing.T) {
-	// Tier holds ~20 bytes. Each object is 10 bytes.
-	r := NewRAMTier(20, 0, 0)
-	putTier(t, r, "k1", "0123456789", "")
-	putTier(t, r, "k2", "0123456789", "")
+	// Each object is a 10-byte body under a 2-char key with empty meta. Its charge is the
+	// body PLUS the per-entry overhead (M1: key + meta strings + fixed struct/list/map
+	// cost) — no longer just len(data). Size the tier to hold EXACTLY two such entries so
+	// the third insert forces one eviction, exactly as the old bare-20-byte tier did
+	// before overhead was accounted.
+	const body = "0123456789" // 10 bytes
+	per := int64(len(body)) + entryOverhead("k1", ObjectMeta{Key: "k1"})
+	r := NewRAMTier(2*per, 0, 0)
+	putTier(t, r, "k1", body, "")
+	putTier(t, r, "k2", body, "")
 	// Touch k1 so it becomes MRU; k2 is now LRU.
 	if _, _, ok := getTier(t, r, "k1"); !ok {
 		t.Fatal("k1 should be present")
 	}
 	// Insert k3 -> must evict k2 (the LRU), keep k1 and k3.
-	putTier(t, r, "k3", "0123456789", "")
+	putTier(t, r, "k3", body, "")
 
 	if _, _, ok := getTier(t, r, "k2"); ok {
 		t.Fatal("k2 should have been evicted")
@@ -75,8 +81,9 @@ func TestRAMTier_LRUEviction(t *testing.T) {
 	if _, _, ok := getTier(t, r, "k3"); !ok {
 		t.Fatal("k3 should be present")
 	}
-	if got := r.Bytes(); got != 20 {
-		t.Fatalf("bytes = %d want 20", got)
+	// Two entries resident, each charged body + overhead.
+	if got := r.Bytes(); got != 2*per {
+		t.Fatalf("bytes = %d want %d (two entries at %d each)", got, 2*per, per)
 	}
 }
 
@@ -85,9 +92,14 @@ func TestRAMTier_LRUEviction(t *testing.T) {
 // eviction (the bit is honored and cleared), but if it is not read again it becomes a
 // normal eviction candidate on the following pressure.
 func TestRAMTier_ClockSecondChanceConsumed(t *testing.T) {
-	r := NewRAMTier(20, 0, 0) // single shard, holds ~2 of the 10-byte objects
-	putTier(t, r, "k1", "0123456789", "")
-	putTier(t, r, "k2", "0123456789", "")
+	// Size the (single-shard) tier to hold EXACTLY two entries once per-entry overhead
+	// (M1) is charged — the 10-byte body plus key/meta/struct overhead — so each insert
+	// past the second forces one eviction, as the old bare-20-byte tier did.
+	const body = "0123456789" // 10 bytes
+	per := int64(len(body)) + entryOverhead("k1", ObjectMeta{Key: "k1"})
+	r := NewRAMTier(2*per, 0, 0)
+	putTier(t, r, "k1", body, "")
+	putTier(t, r, "k2", body, "")
 
 	// Read k1 -> sets its ref bit. Inserting k3 must evict k2 (ref clear) and spare
 	// k1 via its second chance, which also CLEARS k1's ref bit.

@@ -5,7 +5,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "deleg.example.com\u001f/list?page=2",
+      "cacheKey": "1\u001fdeleg.example.com\u001f/list?page=2",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -30,7 +30,7 @@
       "cacheStatusHeader": "X-Cache",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": false,
-      "cacheKeyValue": "ec9c02ebe601",
+      "cacheKeyValue": "11f7796d08ea",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -42,7 +42,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "deleg.example.com\u001f/list",
+      "cacheKey": "0\u001fdeleg.example.com\u001f/list",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -67,7 +67,7 @@
       "cacheStatusHeader": "X-Cache",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": false,
-      "cacheKeyValue": "84cd4e5c3a90",
+      "cacheKeyValue": "2480c2b5544e",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""

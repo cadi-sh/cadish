@@ -11,6 +11,16 @@
 // Accepted / Programmed / ResolvedRefs status conditions. DEFERRED to slice 2 (clear
 // seams + TODOs left in place): HTTPS/TLS listeners + certificateRefs, header/query
 // matchers, cross-namespace ReferenceGrant, and backendRef weights/filters.
+//
+// HTTPRoute filters are currently NOT implemented — none of them. Every filter
+// (RequestHeaderModifier, RequestRedirect, URLRewrite, RequestMirror, …) yields an
+// UnsupportedValue reject and the rule is STILL served WITHOUT the filter applied
+// (fail-open): e.g. a RequestHeaderModifier meant to strip an inbound Authorization
+// header does not run, and the backend is served as if the filter were absent.
+// Implementing the filters — and deciding the serve-vs-block policy for a
+// security-relevant filter (reject the whole rule vs. serve it un-filtered) — is
+// tracked as CAD-12. Do not read the "supported cheaply" phrasing of older comments
+// as truth: it never matched the code.
 package gateway
 
 import (

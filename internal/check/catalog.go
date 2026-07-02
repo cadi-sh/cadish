@@ -1,167 +1,39 @@
 package check
 
 import (
-	"strconv"
 	"strings"
 
 	"github.com/cadi-sh/cadish/internal/cadishfile"
+	"github.com/cadi-sh/cadish/internal/pipeline"
 )
 
-// directivePhase maps a directive keyword to the lifecycle phase it runs in.
-// Setup directives are parse-once and do not contribute to per-request cost.
-var directivePhase = map[string]Phase{
-	// `tls { … }` is parse-once TLS termination config (acme/cert/key/off/hsts and the
-	// `http_redirect_except /path …` :80-redirect exemption). Its sub-options live inside
-	// the block — they are NOT top-level directives, so they are never individually
-	// cataloged or flagged (the walk only inspects top-level nodes); `http_redirect_except`
-	// only shapes the :80 HTTP→HTTPS redirect decision (skip the 301 for named probe/
-	// data-plane paths) and adds NO per-request cost on the served path, so the whole `tls`
-	// block is Setup. See ADR D89.
-	"tls":         PhaseSetup,
-	"cache":       PhaseSetup,
-	"upstream":    PhaseSetup,
-	"cluster":     PhaseSetup,
-	"origin":      PhaseSetup,
-	"lb":          PhaseSetup,
-	"sticky":      PhaseSetup,
-	"host_header": PhaseSetup,
-	// `sni <server-name>` / `http_reuse never` (gap H6) are per-upstream TRANSPORT
-	// knobs parsed once at config load — they shape the origin's http.Transport
-	// (TLS ServerName / DisableKeepAlives), never a per-request matcher — so Setup
-	// (zero per-request cost).
-	"sni":        PhaseSetup,
-	"http_reuse": PhaseSetup,
-	// TLSVERIFY (per-upstream origin TLS verification): `tls_insecure` (skip
-	// verification = HAProxy `ssl verify none`), `ca_file <path>` (verify against a
-	// private CA), `alpn <proto…>` (pin the origin ALPN). All are parsed once at
-	// config load and shape the origin's http.Transport TLS config — never a
-	// per-request matcher — so they are Setup (zero per-request cost). `tls_insecure`
-	// additionally raises a security warning (see detectInsecureOriginTLS).
-	"tls_insecure": PhaseSetup,
-	"ca_file":      PhaseSetup,
-	"alpn":         PhaseSetup,
-	// `resolve [<interval>] [nameserver <ip:port>…]` (RESOLVER, sound subset) is a
-	// per-upstream DNS knob: it picks the nameserver(s) a dns:// pool queries and the
-	// re-resolution interval. Parsed once at config load and applied to the pool's
-	// resolver + ticker — never a per-request matcher — so Setup (zero per-request cost).
-	"resolve":       PhaseSetup,
-	"import":        PhaseSetup,
-	"device_detect": PhaseSetup,
-	"geo":           PhaseSetup,
-	// `trust_proxy <CIDR…>` is the standalone site-level trusted-proxy declaration
-	// (decoupled from the geo block). It is parsed once at config load to populate
-	// Site.TrustedProxies for {geo} resolution and the security `ip` ACL — no
-	// per-request matcher cost — so it is Setup.
-	"trust_proxy": PhaseSetup,
-	"tenant":      PhaseSetup,
-	"normalize":   PhaseSetup,
-	"classify":    PhaseSetup,
-	"admin":       PhaseSetup,
-	// `edge {}` configures the Cadish Edge worker (deploy identity + cache-tier
-	// policies); it adds no per-request cost on the cadish SERVER, so it is Setup.
-	"edge": PhaseSetup,
-	// `access_log off` is a global option that disables the in-memory access-log
-	// fan-out hub (D44). It is read once at startup and changes only whether the hot
-	// path's idle atomic check is ever non-zero — it adds no per-request matcher
-	// cost — so it is Setup.
-	"access_log": PhaseSetup,
-	// global `strict_host` option: reject a request whose Host matches no declared
-	// site address with 421 (instead of the lenient single-site fallback). Read once
-	// at routing-build time; it only changes site selection for an UNDECLARED Host and
-	// adds no per-request matcher cost on the served path, so it is Setup.
-	"strict_host": PhaseSetup,
-	// global `security { audit_log … }` block (WAF v1c, D52): security observability.
-	// The audit-log target is read once at startup and only governs whether ENFORCED/
-	// MONITORED gate events are written to an async, off-hot-path sink — it adds no
-	// per-request matcher cost (and OFF by default = zero cost), so it is Setup.
-	"security": PhaseSetup,
-	// global `proxy_protocol { trust … }` block: the opt-in PROXY-protocol listener
-	// (recover the real client IP behind an L4/TCP-passthrough LB). It is read once at
-	// startup and only governs whether the inbound listener reads a PROXY v1/v2 header
-	// on accept — it adds no per-request matcher cost (and is OFF by default = the bare
-	// listener, zero cost), so it is Setup.
-	"proxy_protocol": PhaseSetup,
-	// global `server { maxconn N; read_timeout D; idle_timeout D }` block: the inbound
-	// data-plane connection knobs. Read once at startup — it shapes the inbound
-	// http.Server timeouts and installs an optional LimitListener — and adds no
-	// per-request matcher cost (and is OFF by default = the shipped defaults, zero
-	// cost), so it is Setup.
-	"server": PhaseSetup,
-
-	"respond":  PhaseRECV,
-	"redirect": PhaseRECV,
-	"purge":    PhaseRECV,
-	"route":    PhaseRECV,
-	"pass":     PhaseRECV,
-	// `upgrade @scope` enables a WebSocket / `Connection: Upgrade` passthrough tunnel
-	// in RECV (before LOOKUP/ORIGIN). COST: it bypasses the cache entirely (implies
-	// pass) AND opens a long-lived, hijacked bidirectional connection per matching
-	// upgrade request — far more expensive than a normal request, so use a tight scope.
-	"upgrade": PhaseRECV,
-	// `rewrite` edits the origin-bound path/query in RECV (before LOOKUP/ORIGIN).
-	// Its per-request cost is its optional matcher scope plus a cheap string op on
-	// the request line (a regex path replace, a query name scan), never the body.
-	"rewrite": PhaseRECV,
-	// SECURITY GATE (WAF v1a, native primitives — server-only, never at the edge).
-	// `allow`/`deny`/`block` are the FIRST step of RECV: evaluated before the cache
-	// key / cache lookup / origin, so an enforced deny touches neither. Their
-	// per-request cost is the gate's matcher conjunction (an `ip` CIDR test, a `geo`
-	// lookup, a `path` glob) — cheap request-phase checks, charged once via the
-	// named-matcher pass. `monitor` is a global toggle (parse-once), so it is Setup.
-	"allow":   PhaseRECV,
-	"deny":    PhaseRECV,
-	"block":   PhaseRECV,
-	"monitor": PhaseSetup,
-	// `rate_limit` is the THIRD step of the security gate (after allow/deny), the
-	// stateful native primitive (WAF v1b, server-only). Its per-request cost is its
-	// optional matcher scope (charged via the named-matcher pass) plus a cheap token-
-	// bucket consult keyed on the resolved client IP / a header / global — a constant-
-	// time map+lock op, no regex, no body. RECV (before cache key / cache / origin).
-	"rate_limit": PhaseRECV,
-
-	// `cookie_allow NAME…` strips every request cookie not on the allowlist, at RECV —
-	// before the cache key and the origin fetch. It is the explicit opt-in to caching
-	// cookie-bearing traffic (the controlled cookies survive; the rest, incl. any
-	// session, are removed). Parse-once name set, no per-request matcher cost.
-	"cookie_allow": PhaseRECV,
-
-	"cache_key": PhaseKEY,
-
-	"cache_ttl": PhaseORIGIN,
-	"storage":   PhaseORIGIN,
-	// `cache_unsafe` is the site-level opt-out of safe-by-default caching: a parse-once
-	// toggle read at compile that flips whether EvalResponse refuses to cache a
-	// Set-Cookie / private / uncovered-Vary response. It carries no matcher scope and
-	// adds no per-request cost (the response-header inspection it disables runs only on
-	// already-cacheable responses), so it is Setup.
-	"cache_unsafe": PhaseSetup,
-	// `cache_credentialed @scope` makes caching ORIGIN-AUTHORITATIVE for the matching
-	// credentialed requests (D101): a RECV-phase decision (it gates the request-time credential
-	// bypass — skip it + forward the original cookies to origin), with the actual store/refuse
-	// precedence applied in EvalResponse. Like `pass` it is a request-phase OR-scope; its
-	// per-request cost is one scope evaluation on a site that declares it (zero otherwise). Its
-	// matcher uses are counted via the `pass`/`strip_cookies`/`upgrade` scope-usage case so a
-	// matcher used only to scope it is not flagged unused.
-	"cache_credentialed": PhaseRECV,
-	// `client_cache_control ignore` is the site-level opt-out of honoring a request's
-	// client-forced revalidation (`Cache-Control: no-cache`/`max-age=0`, `Pragma:
-	// no-cache`; RFC 9111 §5.2.1.4). A parse-once toggle read at compile that flips one
-	// boolean checked on the LOOKUP hot path — when set, the server SKIPS the cheap
-	// client-revalidation header scan entirely (zero per-request cost) and serves the
-	// fresh/stale entry instead of forcing a MISS. It carries no matcher scope, so it is
-	// Setup. (Hot-path note: it gates, and can short-circuit, a per-request header scan.)
-	"client_cache_control": PhaseSetup,
-
-	"header":        PhaseDELIVER,
-	"strip_cookies": PhaseDELIVER,
-	"cors":          PhaseDELIVER,
-	"replace":       PhaseDELIVER,
-	// `encode` compresses the response body on delivery (negotiated on
-	// Accept-Encoding, post-cache). It runs in the DELIVER phase; its per-request
-	// cost is the per-HIT compression CPU, not a matcher evaluation (it carries no
-	// matcher scope in v1), so it adds no matcher-class cost to the breakdown.
-	"encode": PhaseDELIVER,
+// phaseFromDirectivePhase translates a pipeline.DirectivePhase (the canonical,
+// pipeline-owned lifecycle phase in the authoritative directive catalog) to check's
+// cost-model Phase. It is total over the five DirectivePhase values; a new value with no
+// entry here is caught by TestDirectivePhaseTranslationTotal.
+var phaseFromDirectivePhase = map[pipeline.DirectivePhase]Phase{
+	pipeline.DirectiveSetup:   PhaseSetup,
+	pipeline.DirectiveRECV:    PhaseRECV,
+	pipeline.DirectiveKEY:     PhaseKEY,
+	pipeline.DirectiveORIGIN:  PhaseORIGIN,
+	pipeline.DirectiveDELIVER: PhaseDELIVER,
 }
+
+// directivePhase maps a directive keyword to the lifecycle phase it runs in. Setup
+// directives are parse-once and do not contribute to per-request cost.
+//
+// DERIVED from the authoritative directive catalog (pipeline.DirectiveSpecs, CAD-59) —
+// the per-directive phase lives in ONE place now (the Phase field of a
+// pipeline.DirectiveSpec). Adding a directive there gives it a phase here automatically;
+// this map cannot go stale or omit a catalog directive. The rationale for each
+// directive's phase is documented next to its row in internal/pipeline/registry.go.
+var directivePhase = func() map[string]Phase {
+	m := make(map[string]Phase, len(pipeline.DirectiveSpecs()))
+	for _, s := range pipeline.DirectiveSpecs() {
+		m[s.Name] = phaseFromDirectivePhase[s.Phase]
+	}
+	return m
+}()
 
 // phaseOf returns the phase for a directive, defaulting to RECV for unknown
 // directives (they still execute somewhere on the request path).
@@ -478,7 +350,7 @@ func directiveUsages(d *cadishfile.Directive) usages {
 			// catalog would wrongly register the status code as an inline path_regex cost.
 			// Keying on a valid code (not merely "all digits") keeps the catalog in lockstep
 			// with the parser for an all-digit PATH_REGEX combined form (e.g. `@scope 12 …`).
-			if rest := d.Args[i:]; len(rest) >= 3 && !isRedirectCodeToken(rest[0].Raw) {
+			if rest := d.Args[i:]; len(rest) >= 3 && !pipeline.IsRedirectCodeToken(rest[0].Raw) {
 				u.inlines = append(u.inlines, inlineUse{typ: "path_regex", args: rest[:1], pos: rest[0].Pos})
 			}
 		case len(d.Args) >= 1 && !isAllDigits(d.Args[0].Raw):
@@ -732,24 +604,6 @@ func isAllDigits(s string) bool {
 		}
 	}
 	return true
-}
-
-// isRedirectCodeToken reports whether raw is a literal valid 3xx redirect code cadish
-// emits (301/302/303/307/308). It backs the scoped-redirect disambiguation in the cost
-// catalog, kept in lockstep with the pipeline parser (pipeline.isRedirectCodeToken): a
-// leading CODE marks the scope-only form, a non-code first arg marks the combined form's
-// PATH_REGEX — so an all-digit PATH_REGEX (e.g. "12") is not misread as a status code.
-func isRedirectCodeToken(raw string) bool {
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		return false
-	}
-	switch n {
-	case 301, 302, 303, 307, 308:
-		return true
-	default:
-		return false
-	}
 }
 
 // hasArg reports whether any arg's raw text equals s.

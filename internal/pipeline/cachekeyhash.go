@@ -21,7 +21,9 @@ func CacheKeyHash(rawKey string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte(rawKey))
-	return hex.EncodeToString(sum[:])[:cacheKeyHashLen]
+	// Encode only the bytes we emit: cacheKeyHashLen hex chars == cacheKeyHashLen/2
+	// source bytes, so we never build the full 64-char string just to slice 12 off it.
+	return hex.EncodeToString(sum[:cacheKeyHashLen/2])
 }
 
 // CacheKeyHeaderValue resolves the value `header +cache_key NAME[ raw]` emits for a

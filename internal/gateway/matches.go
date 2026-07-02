@@ -135,12 +135,20 @@ func ruleMatches(rt *gatewayv1.HTTPRoute, ri int, rule *gatewayv1.HTTPRouteRule)
 // (recorded); ok is false only when NO backend resolved (the rule routes nothing). A
 // backendRef with no explicit weight defaults to 1; weight 0 is kept (excluded from serving
 // by usableBackends). serviceExists may be nil — then Service existence is NOT enforced.
+// A rule with NO backendRefs at all (a redirect-only or empty rule) also yields ok=false, but
+// with a recorded reject so the zero-backend outcome is observable rather than a silent skip.
 func resolveBackends(rt *gatewayv1.HTTPRoute, ri int, rule *gatewayv1.HTTPRouteRule, grants grantIndex, serviceExists func(ns, name string) bool) ([]gwBackend, bool, []Reject) {
 	rk := routeKey(rt)
 	var rejects []Reject
 	var pool []gwBackend
 	if len(rule.BackendRefs) == 0 {
-		return nil, false, nil
+		// A rule with no backendRefs contributes no backend: a redirect-only rule (legal under
+		// Gateway API, once filters land) or an empty rule. Its matches route nothing and fall
+		// through to the terminal 404. That is not an error and must NOT block sibling rules
+		// (they resolve independently), but it must be OBSERVABLE rather than a silent skip:
+		// surface a reject so an operator can see WHY the rule contributed nothing.
+		return nil, false, []Reject{{Kind: "HTTPRoute", Object: rk,
+			Reason: fmt.Sprintf("rule %d contributed no backend (redirect-only or empty rule); its matches route nothing", ri)}}
 	}
 	for bi := range rule.BackendRefs {
 		be := &rule.BackendRefs[bi]

@@ -303,6 +303,19 @@ type Response struct {
 	// it). Zero ⇒ no per-upstream budget; the server falls back to its global
 	// -idle-timeout. See the server's idle-timeout reader.
 	BetweenBytes time.Duration
+
+	// FromPeer marks a response sourced from a PEER cadish node via cluster
+	// read-through (#7), rather than from the real upstream. The read-through
+	// PeerOrigin sets it on the positive response it returns; a chain.Chain passes the
+	// answering origin's *Response through verbatim, so the flag reaches the server
+	// only when the peer (not the origin fall-through) answered. The server consults it
+	// to honor the per-cluster `peer_store` knob (CAD-52): with `peer_store none` a
+	// peer-sourced read is served-through but NOT teed into this node's local cache, so
+	// a popular key stays "cached once per region" on its owning peer instead of
+	// replicating to every node that happens to serve it. It is false on a real-origin
+	// response (the default local-store behavior is unchanged), and backends that are
+	// not a peer pool never set it.
+	FromPeer bool
 }
 
 // ContentRange returns the Content-Range header (set only for 206 responses), or

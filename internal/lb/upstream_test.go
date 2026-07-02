@@ -88,6 +88,55 @@ func TestPickRoundRobin(t *testing.T) {
 	}
 }
 
+// TestRRIndexNeverNegative guards the 32-bit negative-index panic: once the
+// round-robin cursor's low bits exceed MaxInt, a raw int(counter) narrowing
+// goes negative and (start+i)%n produces an out-of-range index. rrIndex takes
+// the modulo in uint64 space, so every result must stay in [0,n).
+func TestRRIndexNeverNegative(t *testing.T) {
+	const n = 3
+	// Counter values straddling the 32-bit int boundary and the uint64 wrap.
+	counters := []uint64{
+		0,
+		1<<31 - 2, 1<<31 - 1, 1 << 31, 1<<31 + 1, // int32 boundary
+		1<<32 - 1, 1 << 32, // uint32 boundary
+		1<<63 - 1, 1 << 63, // int64 boundary
+		^uint64(0) - 1, ^uint64(0), // uint64 wrap
+	}
+	for _, c := range counters {
+		for i := 0; i < n; i++ {
+			idx := rrIndex(c, i, n)
+			if idx < 0 || idx >= n {
+				t.Fatalf("rrIndex(%d, %d, %d) = %d, want in [0,%d)", c, i, n, idx, n)
+			}
+		}
+	}
+}
+
+// TestPickRoundRobinNear32BitWrap advances the atomic cursor to just below the
+// 32-bit int boundary and confirms pick still returns valid backends without an
+// index-out-of-range panic — the end-to-end version of TestRRIndexNeverNegative.
+func TestPickRoundRobinNear32BitWrap(t *testing.T) {
+	factory, _ := fakeFactory()
+	cfg := staticCfg(t, RoundRobin, "http://a:80", "http://b:80", "http://c:80")
+	u, err := New(cfg, WithOriginFactory(factory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed the cursor two below MaxInt32 so the next few picks cross it.
+	u.rr.Store(1<<31 - 2)
+	seen := map[string]int{}
+	for i := 0; i < 30; i++ {
+		b := u.pick(context.Background(), &origin.Request{}, map[string]bool{})
+		if b == nil {
+			t.Fatal("nil backend")
+		}
+		seen[b.baseURL]++
+	}
+	if len(seen) != 3 {
+		t.Fatalf("round_robin used %d backends across the wrap, want 3", len(seen))
+	}
+}
+
 // TestPickExcludeBaseURL is the F-B2 backstop: WithExcludeBaseURL makes pick never
 // select the excluded backend, even when the shard ring would land on it — so a
 // peerorigin read-through can never be dialed back to self regardless of health-flap

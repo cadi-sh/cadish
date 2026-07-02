@@ -99,6 +99,7 @@ func TestFingerprintHealthFieldsFlip(t *testing.T) {
 		func(h *HealthSpec) { h.Interval = 5 * time.Second },
 		func(h *HealthSpec) { h.Window = 5 },
 		func(h *HealthSpec) { h.Threshold = 3 },
+		func(h *HealthSpec) { h.Host = "vhost.example.com" }, // CAD-44
 	}
 	for i, m := range mods {
 		h := base

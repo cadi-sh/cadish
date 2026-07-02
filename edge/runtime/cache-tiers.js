@@ -8,6 +8,8 @@
 // or marked private/no-store, is NEVER written to L1 or L2. The entry additionally
 // refuses to cache responses to Authorization-bearing requests.
 
+import { clientAcceptsEncoding } from "./interpreter.js";
+
 // Internal metadata header names on an L1-stored Response.
 const H_STORED_AT = "X-Cadish-Stored-At";
 const H_TTL_MS = "X-Cadish-Ttl-Ms";
@@ -148,15 +150,47 @@ export class EdgeCache {
   // lookup returns { state, response, meta, fromL2 }. state is fresh | stale |
   // miss. A miss returns response null. On an L2 hit it returns the rebuilt
   // response and flags fromL2 so the caller can populate L1 read-through.
-  async lookup(key) {
+  //
+  // acceptEncoding is the client's Accept-Encoding field-value (Headers.get shape).
+  // The caller collapses BOTH a present-but-empty and an ABSENT Accept-Encoding to
+  // "" and this code treats "" as identity-only (a non-identity stored coding fails
+  // closed). That is exact for the present-but-empty case (RFC 9110 §12.5.3: an empty
+  // field means only identity is acceptable) but STRICTER than RFC 9110 for the
+  // absent case (an absent field means ANY coding is acceptable) — a deliberate
+  // conservative choice, matched byte-for-byte in the Go server so there is no
+  // Go↔JS divergence (relaxing it is tracked in CAD-33). ENCODING GUARD (parity
+  // with the Go
+  // server's serveFromCache, handler.go ~690): the cache key does NOT partition by
+  // Accept-Encoding (Vary: Accept-Encoding is treated as covered), so a stored copy
+  // may carry a Content-Encoding the origin negotiated for a DIFFERENT client.
+  // Serving it to a client that does not accept that coding hands back an
+  // undecodable body (gzip to an identity-only client, br to a gzip-only client).
+  // The guard lives HERE, in the read layer itself, so no call site can forget it
+  // (CAD-32 — it shipped forgotten twice as inline copies above the reads): an
+  // unacceptable stored coding downgrades the lookup to a MISS (response null,
+  // fromL2 false — so the caller never populates L1 from it) and this client gets a
+  // fresh origin negotiation. identity / no Content-Encoding is always acceptable,
+  // so the common case pays one header read and nothing else.
+  async lookup(key, { acceptEncoding = "" } = {}) {
     if (this.cache) {
       const res = await this.cache.match(this._l1Request(key));
       if (res) {
         const meta = this._readMetaFromResponse(res);
         if (meta) {
           const state = this._state(meta);
-          if (state !== "miss") return { state, response: this._strip(res), meta, fromL2: false };
+          if (state !== "miss") {
+            if (!rejectsEncoding(res, acceptEncoding)) return { state, response: this._strip(res), meta, fromL2: false };
+            // Encoding-rejected L1 hit: cancel the live stream and report a MISS.
+            // Deliberately NO fallthrough to L2: both tiers store the same object
+            // under the same key (same encoding), so an L2 read would only pay a
+            // wasted KV op before rejecting again.
+            cancelBody(res);
+            return { state: "miss", response: null, meta: null, fromL2: false };
+          }
         }
+        // Expired (or metadata-less) L1 copy: the match handed back a live stream;
+        // cancel it so falling through to L2/miss doesn't strand it open.
+        cancelBody(res);
       }
     }
     if (this.distribute) {
@@ -169,6 +203,11 @@ export class EdgeCache {
           if (state !== "miss") {
             const env = decodeKVEnvelope(value);
             const response = new Response(env.body, { status: env.status, headers: env.headers });
+            if (rejectsEncoding(response, acceptEncoding)) {
+              // Encoding-rejected L2 hit: same MISS downgrade (never populate L1 from it).
+              cancelBody(response);
+              return { state: "miss", response: null, meta: null, fromL2: false };
+            }
             return { state, response, meta: metadata, fromL2: true };
           }
         }
@@ -276,13 +315,28 @@ export class EdgeCache {
   // peek returns a stored copy (L1 then L2) for stale-on-error salvage, but ONLY when
   // it is still within its ttl+grace+max_stale window (D70 — the edge no longer serves
   // an unboundedly-old copy on origin failure; max_stale bounds it). Returns
-  // { response, meta } or null when no copy exists or the copy is past max_stale.
-  async peek(key) {
+  // { response, meta } or null when no copy exists, the copy is past max_stale, or its
+  // stored Content-Encoding is not acceptable to this client (acceptEncoding — the
+  // same read-layer ENCODING GUARD lookup applies, CAD-7/CAD-32; the cross-encoding
+  // rule holds even during an outage: an undecodable body is not a salvage). Mirrors
+  // the Go server, whose max_stale salvage runs through serveFromCache and its
+  // ClientAcceptsEncoding check (handler.go ~730).
+  async peek(key, { acceptEncoding = "" } = {}) {
     if (this.cache) {
       const res = await this.cache.match(this._l1Request(key));
       if (res) {
         const meta = this._readMetaFromResponse(res);
-        if (meta && this._withinMaxStale(meta)) return { response: this._strip(res), meta };
+        if (meta && this._withinMaxStale(meta)) {
+          if (!rejectsEncoding(res, acceptEncoding)) return { response: this._strip(res), meta };
+          // Encoding-rejected salvage: cancel the live L1 stream and refuse. NO
+          // fallthrough to L2: both tiers store the same object under the same key
+          // (same encoding), so the KV read would be a wasted op.
+          cancelBody(res);
+          return null;
+        }
+        // Past-max_stale (or metadata-less) L1 copy: the match handed back a live
+        // stream; cancel it so the fallthrough to L2/null doesn't strand it open.
+        cancelBody(res);
       }
     }
     if (this.kv) {
@@ -291,7 +345,12 @@ export class EdgeCache {
         const { value, metadata } = await this.kv.getWithMetadata(key, { type: "arrayBuffer" });
         if (value && metadata && this._withinMaxStale(metadata)) {
           const env = decodeKVEnvelope(value);
-          return { response: new Response(env.body, { status: env.status, headers: env.headers }), meta: metadata };
+          const response = new Response(env.body, { status: env.status, headers: env.headers });
+          if (rejectsEncoding(response, acceptEncoding)) {
+            cancelBody(response);
+            return null;
+          }
+          return { response, meta: metadata };
         }
       } catch {
         /* KV down → no salvageable L2 copy */
@@ -327,4 +386,25 @@ function setRetention(headers, ttlMs, graceMs, maxStaleMs = 0) {
 function defer(ctx, promise) {
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(promise);
   return promise;
+}
+
+// rejectsEncoding reports whether a stored copy is UNSERVABLE to this client: it carries
+// a Content-Encoding the client's Accept-Encoding does not accept (the read-layer
+// ENCODING GUARD — see lookup). identity / no Content-Encoding is always acceptable.
+// clientAcceptsEncoding is the interpreter's faithful mirror of the Go server's
+// ClientAcceptsEncoding (handler.go) — one implementation, both engines.
+function rejectsEncoding(res, acceptEncoding) {
+  const ce = res.headers.get("Content-Encoding") || "";
+  return ce !== "" && !clientAcceptsEncoding(acceptEncoding, ce);
+}
+
+// cancelBody cancels a response's live body stream (the L1 Cache API match hands back
+// a live ReadableStream; dropping the reference without cancelling would strand it
+// open — one leaked stream per rejected/expired read).
+function cancelBody(res) {
+  try {
+    res.body?.cancel();
+  } catch {
+    /* best-effort stream hygiene — never fail the read on it */
+  }
 }

@@ -705,7 +705,11 @@ matches.
 
 Like the other regex matchers it projects to the **edge** IR (the RE2 `(?i)` is lifted
 to a JS `RegExp` flag so the worker never crashes on the inline flag group); the
-cross-runtime conformance suite proves Go and the edge JS decide the same.
+cross-runtime conformance suite proves Go and the edge JS decide the same. One
+exception: a **case-insensitive `(?i)` pattern that contains a non-ASCII byte** is
+delegated to the Cadish server (RE2 case-folds the full Unicode range while the JS `i`
+flag folds only ASCII, so the edge would under-match); ASCII-only `(?i)` stays
+edge-native.
 
 #### `cookie_json` / `header_json`
 
@@ -823,6 +827,31 @@ tls off                             # plain HTTP (e.g. behind a TLS-terminating 
 Optional HSTS knob: `tls { acme …; hsts max_age 31536000 includeSubdomains preload }`.
 Certificates are issued **only** for configured hostnames (never an open issuer).
 
+**Wildcard issuance via ACME DNS-01** (`dns_provider`) — for a true `*.example.com`
+certificate:
+
+```
+example.com, *.example.com {
+    tls {
+        acme you@example.com
+        dns_provider cloudflare {$CF_API_TOKEN}   # DNS-01 challenge → wildcard cert
+    }
+}
+```
+
+`dns_provider NAME TOKEN` selects the DNS-01 challenge provider used to prove domain
+control by writing an `_acme-challenge` TXT record — the only ACME challenge type that
+can authorize a wildcard. Supported provider: **`cloudflare`**. Supply the token via an
+environment placeholder (`{$CF_API_TOKEN}`), **never a literal** — the Cloudflare API
+token needs the **`Zone:DNS:Edit`** permission for the zone(s). An unknown provider or a
+missing token is a hard `cadish check`/`cadish run` error. Without a `dns_provider`, a
+`*.example.com` ACME site still works but obtains a **separate on-demand certificate per
+concrete subdomain** (HTTP-01/TLS-ALPN-01), not a single wildcard — see [tls.md](tls.md).
+
+> Status: the `dns_provider` config surface and the Cloudflare provider ship in CAD-27;
+> the DNS-01 issuance/renewal engine that consumes them is landing next (the current
+> autocert issuer has no DNS-01 support). See [tls.md](tls.md) §Wildcard.
+
 **Keep a probe / data-plane path answering on plain `:80`** — `http_redirect_except`:
 
 ```
@@ -895,6 +924,7 @@ upstream web {
     shard_by    url | key                                     # consistent-hash (clusters)
     health      GET / expect 301 interval 5s window 6 threshold 3
     health      GET /list/ expect 2xx 3xx interval 5s            # list / class form
+    health      GET / expect 200 host www.example.com interval 5s  # probe Host (name-vhost origin by IP)
     timeout     connect 5s first_byte 600s between_bytes 30s
     max_conns   800
 }
@@ -915,6 +945,22 @@ cluster peers { to k8s://cadish-peers.default:6081; shard_by url }
   WordPress root that answers 200 on one deploy and 301 on the next stays UP under
   `expect 2xx 3xx` (HAProxy `http-check expect rstatus 2|3..` parity). Single-int
   is unchanged.
+- `health … host NAME` sets the **Host header** the active probe sends. This matters
+  when the origin is a **name-based vhost** reached by **IP** (`to https://203.0.113.11:443`):
+  without it the probe goes out with `Host: 203.0.113.11`, the origin answers **421/502**,
+  the probe never passes `expect`, and the backend starts (and stays) **DOWN** from boot —
+  a whole-tier outage (HAProxy `http-check send … hdr Host <vhost>` parity). The probe Host
+  is resolved through this **defaulting chain**, highest priority first:
+  1. the explicit `health … host NAME` token;
+  2. a **fixed** `host_header VALUE` (a `host_header preserve`/`origin` names no vhost, so it
+     does **not** count — `preserve` forwards the absent client Host and `origin` sends the IP);
+  3. for an **HTTPS** probe only, the `sni NAME` (the same name sent in the TLS ClientHello,
+     so the Host matches the certificate's vhost);
+  4. otherwise the `to` host (the historical default).
+  `cadish check` **warns** (`health-probe-no-host`) when an `expect` probe targets an
+  **IP-literal** `to` with none of the above set. The reserved warm-readiness probe
+  `health GET /.cadish/readyz …` is **exempt** — it is answered before site selection and
+  needs no Host.
 - `health … window N` is the sliding count of recent probe outcomes (default 3); the
   FSM allocates one `N`-entry ring **per backend**, so `N` is **bounded** (max 100000).
   An absurd window (e.g. `window 2000000000`, which would allocate ~2 GB per backend at
@@ -948,9 +994,11 @@ cluster, point it at a kubeconfig: `cadish run --kubeconfig PATH` (precedence:
 `--kubeconfig` > `KUBECONFIG` > in-cluster > `~/.kube/config`).
 
 **RBAC (least privilege).** cadish only needs `get/list/watch` on
-`discovery.k8s.io/endpointslices` — named ports come from the EndpointSlices' own
-port list, so no `services` access is required. Apply the ready-made read-only
-manifest [`deploy/k8s/rbac-resolver.yaml`](../deploy/k8s/rbac-resolver.yaml);
+`discovery.k8s.io/endpointslices` and `services` — named ports come from the
+EndpointSlices' own port list, and the Service spec disambiguates a **multi-port**
+Service referenced by port **number** (slices key ports by name only). Apply the
+ready-made read-only manifest
+[`deploy/k8s/rbac-resolver.yaml`](../deploy/k8s/rbac-resolver.yaml);
 the out-of-cluster kubeconfig recipe is in [`deploy/README.md`](../deploy/README.md).
 - An `upstream` with a `bucket` line is an **S3 origin** instead:
   `upstream s3 { to https://s3.endpoint; bucket media }`. Credentials are optional:
@@ -1101,7 +1149,7 @@ EndpointSlice resolver, not DNS.
 > pre-existing behavior.)
 
 #### `origin chain`
-Composable origin fallback — try A, fall through to B on miss/4xx/5xx:
+Composable origin fallback — try A, fall through to B:
 
 ```
 upstream s3         { to https://s3.endpoint; bucket media }
@@ -1109,8 +1157,21 @@ upstream cloudfront { to https://d111.cloudfront.net }
 origin chain s3 -> cloudfront
 ```
 
+The chain falls through to the next member on a **connection/transport error**, a
+**404** (a full-body 404/410 is held as the *negative* answer so the server can
+negatively cache the real error page if every member misses), or any **5xx**. Any
+**other 4xx (401, 403, …) is a definitive answer and stops the chain** — it is
+surfaced, never retried against the next member. Full policy (and the Go-level
+overrides): [`origin.md`](origin.md#fall-through-status-set-configurable).
+
 The chain becomes the site's default origin. Members remain individually
 selectable by `route`.
+
+> **`route` bypasses the chain.** `route @x -> member` sends matching traffic
+> **directly** to that member — no fallback fires on that path. The chain applies
+> **only** as the site's *default* origin, i.e. to requests no `route` rule claims.
+> If a routed path also needs the fallback, don't `route` it — let it fall to the
+> chain default.
 
 #### `cluster { … }` — region-local peer cache (clustering)
 
@@ -1125,9 +1186,11 @@ cluster {
     self     http://10.0.0.1:6081           # this node (must be one of peers)
     peers    http://10.0.0.1:6081 http://10.0.0.2:6081 http://10.0.0.3:6081
     peers    dns://cadish-peers:6081         # static and/or dns:// / k8s://… discovery
+    listen   10.0.0.1:6081                   # dedicated plain-HTTP peer listener (standalone TLS)
     region   gra                             # scopes the cluster; the hop-guard value
     mode     read_through | owner            # default read_through
     fallback strict | degraded               # owner mode, owner-down (default degraded)
+    peer_store local | none                  # read_through: tee peer reads locally? (default local)
     health   GET /.cadish/readyz expect 200 interval 1s window 3 threshold 2
 }
 ```
@@ -1139,19 +1202,23 @@ cluster {
 
 | Directive | Meaning |
 |-----------|---------|
-| `self URL` | This node's own peer URL; identifies "us" on the ring. Must appear in `peers` (enforced when all peers are static). |
+| `self URL` | This node's own peer URL; identifies "us" on the ring. Must appear in `peers` (enforced when all peers are static). Its **port must be served by a listener this node opens** — the data HTTP listener (`-addr`, plain deployments only) or the dedicated `listen` peer listener; otherwise `cadish check`/`run` errors (see **Peer reachability** below). |
 | `peers URL…` | Peer cadish nodes (repeatable). Reuses the `upstream` `to` target syntax: static `http(s)://`, `dns://` periodic discovery, or `k8s://service.namespace:port` EndpointSlice discovery. |
+| `listen IP:PORT` | **Optional.** Opens a **dedicated plain-HTTP peer listener** on this address for inbound peer traffic, needed by the **standalone-TLS bare-metal** topology (below). `self`/`peers` then point at this port. Omit it in the k8s / behind-LB topology, where peers reach the node on the plain data listener (`-addr`). Bound once at startup (like `:443`); changing it needs a restart (a reload WARNs). |
 | `region NAME` | Cluster scope. Stamped as the `X-Cadish-Peer` hop header; a hop from a different region is treated as a fresh client request. |
 | `mode read_through\|owner` | How #7 and #8 coexist (below). Default `read_through`. |
 | `fallback strict\|degraded` | Owner-mode behavior when the key's owner is down. Default `degraded`. |
+| `peer_store local\|none` | **Read-through only.** Whether a response fetched from a peer is **teed into this node's local cache**. `local` (default) replicates it locally (lower latency, N× storage); `none` serves it through without storing (region capacity ~1×, an extra peer hop per hit on non-owners). See **Read-through replication** below. Inert in `owner` mode. |
 | `health …` | Active peer-health probe (same spec as `upstream`); reuses the lb health FSM. |
 
 **`mode read_through` (#7 — opportunistic peer read-through).** On a local cache
 MISS the node asks the **owning peer** (consistent-hash over peers, keyed on the
-request path) for the object before going to origin; a peer hit is streamed and
-stored locally (same tee contract as origin), a peer miss/unreachable falls
-through to origin. No request is re-routed — every node may serve any key. Modeled
-as a peer `origin.Origin` composed *before* the real origin in a chain.
+request path) for the object before going to origin; a peer hit is streamed to the
+client and — with the default `peer_store local` — **also teed into this node's local
+cache** (same tee contract as origin; see **Read-through replication** below to keep it
+once-per-region with `peer_store none`), a peer miss/unreachable falls through to
+origin. No request is re-routed — every node may serve any key. Modeled as a peer
+`origin.Origin` composed *before* the real origin in a chain.
 
 **`mode owner` (#8 — authoritative ownership routing).** One node **owns** each key
 on the ring. A request landing on a non-owner is **reverse-proxied to the owner**
@@ -1159,6 +1226,42 @@ on the ring. A request landing on a non-owner is **reverse-proxied to the owner*
 own L7 director. If the owner is **down**: `fallback strict` serves the request
 locally (accepts a transient duplicate); `fallback degraded` tries the next ring
 node, then local.
+
+**Read-through replication — `peer_store local` (default) vs `none`.** In
+`read_through` mode a local miss is fetched from the owning peer and, by default,
+**teed into this node's local cache** (`peer_store local`). But client load balancing
+spreads requests across nodes (round-robin / least-conn, **not** hash-by-key), so any
+node that serves key *K* ends up storing *K* locally — a popular key **replicates
+toward every node**, and a region's effective cache capacity trends to **~1× per node**
+rather than "cached once per region". `peer_store` lets you pick the point on that
+tradeoff:
+
+| Setting | Storage per hot key | Latency on a repeat | When |
+|---------|--------------------|---------------------|------|
+| `mode read_through` + `peer_store local` (default) | up to **N×** (once per node that serves it) | **lowest** — a repeat is a local HIT, no peer hop | Working set fits in each node's cache; you want the lowest possible hit latency and can spend the RAM/disk. |
+| `mode read_through` + `peer_store none` | **~1×** — the owning peer keeps the only copy | one extra **intra-region peer hop** on every hit landing on a non-owner (never a local HIT) | Large working set relative to per-node cache; you want region capacity to scale with node count, not collapse to 1×. |
+| `mode owner` | **1×** — cached only on the ring owner | one peer hop on every non-owner request (the owner-route), then the owner's cache | You want strict single-ownership and are comfortable with cadish acting as its own L7 director for every request, not just misses. |
+
+`peer_store none` is a **serve-through**: the peer response streams to the client but is
+never committed to the local tiers (it reuses the same no-store path an uncacheable
+response takes, so it opens no cache writer and leaves the coalescer's single-flight
+intact). `peer_store none` differs from `mode owner` in **who does the extra hop and
+when**: read-through only pays the peer hop on a **local miss** (a self-owned or
+already-local key is served with no hop), whereas owner mode routes to the owner on
+**every** non-owner request. `peer_store` has **no effect in `owner` mode** (owner
+routing reverse-proxies without teeing a peer response, so there is nothing to gate).
+
+Because `peer_store none` stores nothing locally, it does **not** build a shared local
+entry for the coalescer to fan a request herd into: each coalesced local miss on a
+non-owner is sent to the owning peer individually. That is by design — the herd is
+absorbed by the **owner's** cache (one origin fetch there, then peer HITs), not by a
+local single-flight — so a non-owner under a thundering herd makes one peer request per
+distinct in-flight miss rather than collapsing them to a single peer fetch.
+
+> **Changing the default is a topology decision.** The default stays `local` — the
+> historical behavior — so an existing cluster is unchanged. Switch to `none` only when
+> you have consciously decided the region should hold one copy per key (capacity over
+> per-hit latency); the knob just makes that possible.
 
 **A `pass` goes straight to origin — never via a peer (both modes).** A request whose
 URL is defined `pass` (and the credential bypass that is never stored) is fetched
@@ -1181,6 +1284,38 @@ actually cache once are sharded.
 > the plain-HTTP peer hop — it is not a cache-key input, but `{proto}`/scheme-based
 > redirects differ for a proxied request; prefer a uniform-scheme entry such as DNS
 > round-robin over one scheme.)
+
+**Peer reachability — pick the topology (`listen` or not).** Peers reach a node by
+dialing its `self` URL over **plain HTTP** (the peer client neither follows redirects
+nor can verify a TLS cert against a bare IP). So `self`'s port must be answered by a
+listener that serves plain, un-redirected HTTP:
+
+- **Behind an LB / in Kubernetes (TLS terminated upstream).** cadish runs plain: the
+  data listener (`-addr`, e.g. `:80` or the pod port) *is* the peer port. Set
+  `self`/`peers` to that port and **omit `listen`** — the k8s topology, unchanged.
+
+- **Standalone TLS on bare metal (cadish terminates TLS itself).** The data plane is a
+  `:80` HTTP→HTTPS **redirect** + a `:443` **TLS** listener, and **neither can carry
+  peer reads** — a peer dialing `:80` is 301'd, and one dialing `https://IP:443` fails
+  cert verification against an IP. Add a **dedicated plain-HTTP peer listener** with
+  `listen <ip>:<port>` (e.g. `listen 10.0.0.1:6081`) and point `self`/`peers` at that
+  port. Without it, `cadish check` and `cadish run` **error** ("this node terminates
+  TLS, so the data plane cannot carry plain peer traffic — add `cluster listen …`"),
+  instead of silently degrading to "every node isolated + peer health flapping" at
+  runtime.
+
+> **The peer listener serves ONLY peer traffic.** It admits a request **only if** it
+> carries the `X-Cadish-Peer` marker for a configured region; anything else gets `403`.
+> It is **not** an anonymous plain-HTTP mirror of a TLS-only site. But the marker is the
+> *only* authentication (a guessable region string), so — exactly like the data-plane
+> hop guard — the peer listener assumes a **firewalled, cadish-only peer subnet**: bind
+> `listen` to a private address and declare that subnet in `trust_proxy` (required
+> anyway for the hop guard). See the isolation requirement below.
+
+> **`cadish check` assumes the default `-addr`/`-https-addr`.** The reachability error
+> is computed against the default data-plane ports (`:80`/`:443`) since `check` has no
+> access to the run-time flags; `cadish run` re-validates against the real flag values
+> at startup (the authoritative check).
 
 **Loop / storm safety.** A request forwarded to a peer carries `X-Cadish-Peer:
 <region>`; a node that sees it serves locally and **never re-forwards** (no
@@ -1249,6 +1384,8 @@ edge {
     skip       @assets          # never cache at the edge (Cloudflare serves natively)
     kv_ttl       5m             # cap KV (L2) retention (default: object ttl+grace)
     kv_max_bytes 1MB            # objects larger than this never enter KV (L1-only)
+    bypass_passes               # opt-in: auto-carve pure-pass paths OUT of the worker
+    bypass /transmit* /v2/*     # operator-declared carve-outs (path_beg-style)
 }
 ```
 
@@ -1261,6 +1398,8 @@ edge {
 | `distribute`/`local`/`skip @scope` | Per-scope tier override (first-match-wins; evaluated with the origin response in scope, so `content_type` works). |
 | `kv_ttl DURATION` | **Global** cap on KV (L2) *retention* — how long a blob physically stays in KV before auto-deleting. This is **not** the object's cache TTL: freshness (HIT/STALE/expired) is decided by the object's own `cache_ttl`/`grace`, the same at every POP. Effective KV retention = `clamp(ttl+grace, 60s, kv_ttl)` (60s is KV's hard floor). Default: `ttl+grace` (no cap). Keep it **short** for `distribute` scopes — it bounds how long a purged/stale entry can stay warm across POPs (see below). |
 | `kv_max_bytes SIZE` | **Global** hard size bound for the KV tier. A response body larger than this is written to **L1 only, never KV**, regardless of its `distribute` tier (it still caches per-POP). Protects the KV write rate/storage and stays under Workers KV's 25 MB hard cap. Default `1MB`; a value > 25 MB is a build warning. |
+| `bypass_passes` | Opt-in **route exclusion**, auto-derived: paths the worker would *only* ever `pass` (unconditional, path-only, no edge-unique caching/short-circuit) are projected as **no-script Cloudflare routes**, so CF never runs the worker for them — proxied straight to the origin (which runs the same config). `cadish edge build` always reports the excludable set (`route-excludable:`); the bare toggle applies it. Default **OFF** (it changes production routing — review, then enable). Depth: [`edge.md`](edge.md#bypass_passes--skip-the-worker-for-paths-it-would-only-ever-pass-d105). |
+| `bypass PATTERN…` | **Operator-declared** route exclusions (the HAProxy `path_beg`-bypass analog, for pass sets the auto-derive refuses). Each pattern is a leading-`/` exact path (`/atvpanel`) or trailing-`*` prefix glob (`/transmit*`) — anything else is a compile error — crossed with every worker-route host. Declaring `bypass` is itself the opt-in (no `bypass_passes` needed); patterns are taken at your word, and `edge build` **warns** when one shadows an edge-cached path (that path is never edge-cached). Depth: [`edge.md`](edge.md#bypass-pattern--operator-declared-route-exclusions-d105). |
 
 > **KV invalidation is TTL-only — purge is not globally immediate.** A `purge`/BAN
 > invalidates the cadish **server** and per-POP L1, but does **not** reach into the
@@ -1274,9 +1413,14 @@ edge {
 
 The cache-tier policies (`default` + per-scope + `kv_ttl`/`kv_max_bytes`) ARE projected into the worker IR;
 the deploy identity is not. Deploy with `cadish edge deploy` (uploads, no routes),
-`enable` (attach routes), `disable` (instant kill switch). Auth via `CF_API_TOKEN`;
-the upstream URL is a deploy-time binding (`-origin` / `CADISH_EDGE_ORIGIN`), never
-in the IR.
+`enable` (attach routes + any `bypass`/`bypass_passes` exclusions), `disable`
+(instant kill switch, removes the exclusions too). Auth via `CF_API_TOKEN`; the
+upstream URL is a deploy-time binding (`-origin` / `CADISH_EDGE_ORIGIN`), never in
+the IR. To tell the two serving paths apart: every **worker-served** response
+carries **`X-Cadish-Edge`** (value = the Cloudflare colo, always on, never set by
+the server) — its absence means CF served the request **origin-direct** (a `bypass`
+route exclusion, or the worker disabled). The cache-status header alone cannot
+distinguish the two, since the server behind emits it as well.
 
 ### RECV
 
@@ -1383,7 +1527,7 @@ rate_limit [@scope… | INLINE-MATCHER] RATE [burst N] [key ip|header NAME|globa
 | `@scope…` / inline matcher | *(optional)* limit only matching requests (`rate_limit @api …` limits only `@api`). Omit to limit every request to the site. |
 | `RATE` | **required** — `Nr/s`, `Nr/m`, or `Nr/h` (requests per second / minute / hour; `N` may be a decimal). This is the steady refill rate. |
 | `burst N` | *(optional)* the bucket **capacity** is `max(1, N)` — a full bucket admits exactly `N` requests in an instant (NOT `N+1`), then throttles to `RATE`. Default `0` → capacity 1 (strict, one token at a time). |
-| `key ip` *(default)* | bucket per **real client IP** — the trusted-proxy-resolved client IP, the *same* resolution as [`{geo}`](#geo) / the [`ip`](#matchers) matcher (never the immediate peer). |
+| `key ip` *(default)* | bucket per **real client IP** — the trusted-proxy-resolved client IP, the *same* resolution as [`{geo}`](#geo) / the [`ip`](#matchers) matcher (never the immediate peer). **IPv6 is bucketed per `/64`, not per `/128`** (see below). |
 | `key header NAME` | bucket per value of request header `NAME` (e.g. an API key). |
 | `key global` | one whole-site bucket (every client shares it). |
 | `monitor` | per-rule monitor: log a *would-429* and **pass** instead of throttling (also enabled site-wide by the global `monitor` directive). |
@@ -1391,6 +1535,14 @@ rate_limit [@scope… | INLINE-MATCHER] RATE [burst N] [key ip|header NAME|globa
 On exceed: **`429 Too Many Requests`** with a **`Retry-After`** header (whole
 seconds until the next token). The bucket is a **token bucket** refilled at `RATE`,
 capped at `max(1, burst)`.
+
+> **`key ip` and IPv6 — bucketed per `/64`.** An IPv4 client keys on its full `/32`
+> address. An **IPv6** client keys on its `/64` **prefix**, not its full `/128`: ISPs
+> routinely hand a single subscriber a whole `/64` (or larger), so keying on the full
+> address would let one client rotate through the 2^64 addresses of its `/64` to sail
+> past a per-client limit. Masking to `/64` aggregates that whole allocation into one
+> bucket. Two *different* `/64`s remain distinct clients. (The `/64` prefix is a fixed
+> sane default, not yet a config knob.)
 
 > **Not a permanent block.** `rate_limit` throttles a *rate*; it is not an
 > access-control primitive. A `RATE` of `0` never refills, but the initial capacity
@@ -1434,6 +1586,31 @@ Synthetic response — short-circuits cache and origin (great for health checks)
 ```
 respond /health-check 200 "OK"      # PATH CODE ["BODY"]   (exact-path form)
 ```
+
+**Response headers** — both forms accept an optional `{ header … }` block that
+attaches **literal** header ops to the synthetic. A `respond` answers in RECV,
+*before* the deliver phase, so the site's response-side [`header`](#header)
+directives never run on it — this block is how operator headers reach it:
+
+```
+respond /maintenance 503 "Down for maintenance" {
+    header Retry-After 120                          # set
+    header Content-Type "text/html; charset=utf-8"  # overrides the text/plain default
+    header +Link "</style.css>; rel=preload"        # append
+    header -X-Debug                                 # remove
+}
+```
+
+Ops run **after** the synthetic's base headers, so `header Content-Type …` overrides
+the default `text/plain; charset=utf-8`. The surface is deliberately narrower than
+the deliver-phase `header` directive — each of these is a **compile error**, never a
+silent drop: a template placeholder in a value (`{http.NAME}`/`{geo}`/… — literal
+values only), the cache-state specials (`+cache_status`/`+cache_key`/`+cache_age`/
+`+cache_ttl_remaining` — a short-circuit never touches the cache), a per-op `@scope` (the enclosing `respond`
+already selects), and the protected `Location`/`Content-Length` names. The
+exact-path form's block is applied **byte-identically by the edge worker** (Cadish
+Edge projects it as `recv.respond[].headers`); the scoped form stays server-only as
+before. `respond on_error` does **not** take the block (use its `content_type T`).
 
 **Scoped form** — `respond @scope… STATUS ["BODY"]`: instead of an exact path, a
 **conjunction of (optionally `!`-negated) matcher refs** (the same grammar as
@@ -1726,6 +1903,36 @@ form. The translation-map form (`redirect CODE map { … }`) does not support it
 
 Both the cadish server and the edge runtime (Cadish Edge) attach the header
 byte-identically when `no_store` is present.
+
+##### `{ header … }` block (response headers on the 3xx)
+
+The regex, scoped, and scoped path-regex forms accept an optional trailing
+`{ header … }` block that attaches **literal** header ops to the redirect response.
+A `redirect` answers in RECV, *before* the deliver phase, so the site's
+response-side [`header`](#header) directives never run on it — this block is how
+operator headers reach the 3xx (the same block `respond` takes):
+
+```
+@lang cookie lang es
+redirect @lang 302 https://es.example.com{uri} no_store {
+    header X-Redirect-By cadish        # set
+    header +Link "</a>; rel=alternate" # append
+    header -X-Debug                    # remove
+}
+```
+
+- Ops run **after** `Location` and the `no_store` Cache-Control, so an explicit
+  `header Cache-Control …` in your own block refines the modifier's value.
+- **`Location` can never be set, appended, or removed by an op** — the redirect
+  `TARGET` (and its open-redirect authority guard, above) owns it. This is rejected
+  at compile **and** skipped defensively at runtime in both the server and the edge
+  worker. `Content-Length` is likewise protected.
+- Values are **literals only** (v1): a template placeholder in a value is a compile
+  error, as are the cache-state specials (`+cache_status`/`+cache_key`/`+cache_age`/
+  `+cache_ttl_remaining`) and a per-op `@scope`. The translation-map form takes no header block (its block
+  *is* the map).
+- Both the cadish server and the edge worker apply the ops byte-identically
+  (projected as `recv.redirect[].headers` — see [`edge.md`](edge.md)).
 
 *Language-redirect example* (subdomain + path translation in one 301):
 
@@ -2779,6 +2986,8 @@ header X-Frame-Options SAMEORIGIN       # set (NAME VALUE)
 header +Link "</a>; rel=preload"        # append (+NAME VALUE)
 header +cache_status X-Cache            # emit HIT/MISS/HIT-STALE/HIT-STALE-ERROR into X-Cache
 header +cache_key X-Cache-Key           # emit the cache-key HASH (12-hex) into X-Cache-Key
+header +cache_age X-Age                 # emit the object age in seconds (Varnish X-Age)
+header +cache_ttl_remaining X-TTL       # emit the remaining fresh TTL in seconds (Varnish X-TTL)
 header @images Cache-Control "public, max-age=31536000"   # scoped by @matcher
 ```
 
@@ -2911,6 +3120,34 @@ header +cache_age    X-CF-Cache-Age     # e.g. 45 (on a HIT)
 - It also works at the **edge**: the Cadish Edge worker materializes the age from the
   cache-tier `meta.storedAt` timestamp, matching the Go server's freshness-index age
   computation byte-identically (proven by the conformance suite).
+
+##### `+cache_ttl_remaining` — expose the remaining fresh TTL in seconds (debug)
+
+A delivery-only debug special, parsed exactly like `+cache_age`, that emits the
+**remaining fresh TTL of the cached object in whole seconds** into a response header —
+the Varnish **`X-TTL`** complement to `+cache_age`'s **`X-Age`** (age says *how old* the
+object is, this says *how much fresh life is left*):
+
+```
+header +cache_status X-Cache            # HIT / MISS / HIT-STALE
+header +cache_age    X-Age              # e.g. 10 (seconds since stored)
+header +cache_ttl_remaining X-TTL       # e.g. 50 (seconds of freshness left)
+```
+
+- **`+cache_ttl_remaining NAME`** emits an **integer** (e.g. `"50"`) — the whole seconds
+  until the object stops being fresh (`freshUntil − now`, i.e. the assigned TTL minus the
+  object's age). On the same object, **`+cache_age` + `+cache_ttl_remaining` sum to the
+  assigned TTL**.
+- It is **floored at 0**: a **stale-in-grace** HIT (past the fresh TTL, still served from
+  grace while revalidating) reports `0` — never a negative value.
+- It is **emitted only on a cache HIT** (fresh or stale). On a MISS or a bypassed (`pass`)
+  request the header is absent — there is no stored object to report on.
+- It is **delivery-only** (response-side) like `+cache_status`; it can be scoped with a
+  leading `@matcher`. The value is never baked into the IR — it is computed from the
+  object's stored TTL window at serve time.
+- It also works at the **edge**: the Cadish Edge worker materializes the remaining TTL from
+  the cache-tier `meta.storedAt` + `meta.ttlMs`, matching the Go server's freshness-index
+  computation (proven by the conformance suite).
 
 #### `strip_cookies`
 Drop the response `Set-Cookie` on matching responses — the faithful equivalent of

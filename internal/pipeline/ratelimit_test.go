@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"testing"
@@ -83,6 +84,47 @@ func TestRateLimitDefaultKeyIP(t *testing.T) {
 	}
 	if a.RateLimit.Key == b.RateLimit.Key {
 		t.Error("default key must be per-IP (distinct IPs => distinct keys)")
+	}
+}
+
+// TestRateLimitKeyIPv6AggregatesPer64 verifies the IPv6-rotation defense (F9): a
+// `key ip` bucket keys on the client's /64 prefix, not its full /128, so 1000 distinct
+// addresses drawn from one 2001:db8::/64 all share ONE bucket (an attacker cannot rotate
+// within a /64 to escape a per-client limit). Two DIFFERENT /64s stay distinct, and IPv4
+// is unaffected (keyed on the full /32).
+func TestRateLimitKeyIPv6AggregatesPer64(t *testing.T) {
+	p := compileSrc(t, `example.com {
+	rate_limit 5r/s key ip
+	cache_ttl default ttl 60s
+}
+`)
+	keyFor := func(addr string) string {
+		d := p.EvalSecurity(&Request{Host: "example.com", Path: "/", RealClientIP: netip.MustParseAddr(addr)})
+		if d.RateLimit == nil {
+			t.Fatalf("rate_limit must apply to %s", addr)
+		}
+		return d.RateLimit.Key
+	}
+
+	// 1000 distinct addresses inside a single /64 must collapse to ONE bucket key.
+	base := keyFor("2001:db8::1")
+	for i := 0; i < 1000; i++ {
+		// Vary the low 64 bits (host portion, four 16-bit groups) across the /64.
+		h := uint32(i * 2654435761)
+		addr := fmt.Sprintf("2001:db8::%x:%x:%x:%x", i&0xffff, (h>>16)&0xffff, h&0xffff, (i*7)&0xffff)
+		if got := keyFor(addr); got != base {
+			t.Fatalf("addr %s in 2001:db8::/64 got key %q, want shared %q (IPv6 must bucket per /64)", addr, got, base)
+		}
+	}
+
+	// A DIFFERENT /64 must be a distinct bucket.
+	if other := keyFor("2001:db8:0:1::1"); other == base {
+		t.Errorf("2001:db8:0:1::/64 shares a bucket with 2001:db8::/64; different /64s must be distinct")
+	}
+
+	// IPv4 is unchanged: distinct /32 addresses remain distinct buckets.
+	if keyFor("1.2.3.4") == keyFor("1.2.3.5") {
+		t.Error("distinct IPv4 addresses must keep distinct buckets (v4 keys on the full /32)")
 	}
 }
 
@@ -217,7 +259,7 @@ func TestRateLimitAllowShortCircuits(t *testing.T) {
 // reads p.rateLimitRules), so a rate_limit rule never leaks to the edge. A scoped
 // rate_limit must also not drag its `@api` path matcher in as an unexpected leak of
 // a *server-only* construct (path itself is edge-capable, but here it is used only
-// by a server-only directive, so EdgeMatchers should still only expose named
+// by a server-only directive, so ViewMatchers should still only expose named
 // matchers used by edge-projected directives).
 func TestRateLimitNotInEdgeIR(t *testing.T) {
 	p := compileSrc(t, `example.com {
@@ -226,7 +268,7 @@ func TestRateLimitNotInEdgeIR(t *testing.T) {
 	cache_ttl default ttl 60s
 }
 `)
-	// EdgeMatchers exposes named matchers; `path` is edge-capable so @api may appear,
+	// ViewMatchers exposes named matchers; `path` is edge-capable so @api may appear,
 	// but crucially there is NO rate_limit projection. Assert the pipeline reports a
 	// security gate (server-side) yet the projector has no rate-limit surface.
 	if !p.UsesSecurityGate() {

@@ -95,20 +95,78 @@ many concurrent large ones, from OOM-killing the process.
 
 ## Persistence and restart (disk tier)
 
-Blob content lives at `<dir>/blobs/<sha256(key)>`. The index (metadata + LRU
-order) is persisted to `<dir>/index.json`.
+Blob content lives at `<dir>/blobs/<aa>/<bb>/<sha256(key)>` — a two-level fan-out
+by the first two hex bytes of the hash (at most 65536 leaf directories) so no
+single directory ever holds millions of entries. In-progress writes stream through
+`<dir>/blobs/wip/` and are renamed into place on commit (a same-filesystem, atomic
+rename); at startup the reaper scans **only** `wip/` for crashed-write orphans, so
+boot cost is proportional to the number of orphans, not the whole cache. A small
+`<dir>/blobs/.layout` marker records the blob-layout version so a normal boot skips
+any directory scan entirely. Blob paths are **derived** from the key's hash, never
+stored.
+
+The index (metadata + LRU order) is persisted as **one file per shard**,
+`<dir>/index-<n>.json` (`n` = shard number). A shard's file is (re)written only
+when that shard changed, so index-flush cost tracks the number of *dirty* shards
+rather than the total object count. Each file begins with a one-line header
+carrying a CRC (CRC-32/Castagnoli) over its JSON body; on load the CRC is
+recomputed and any mismatch — a torn/partial write from a power loss — drops **only
+that shard's** entries instead of poisoning the whole index. Every entry is re-homed
+to its shard by hash on load, so a shard-count change across restarts (a bigger or
+smaller `disk` budget) still loads every object.
+
+**Upgrade migration.** A cache written by an older build is migrated on first boot,
+in two independent dimensions:
+
+- **Blob layout** (flat `<dir>/blobs/<sha256(key)>` → fan-out): each blob is renamed
+  (metadata-only, no copy) into its fan-out home, streaming the directory in bounded
+  batches so memory stays flat even at millions of objects.
+- **Index format** (a single legacy `<dir>/index.json` → the per-shard files): the
+  old file is read, its entries distributed into the per-shard files, and the legacy
+  file removed **last** — that removal is the migration commit point, so a crash
+  mid-migration simply re-runs it on the next boot.
+
+Both migrations are idempotent, preserve every servable object across the upgrade,
+and are paid once. (Verified by `TestMigrateSingleIndexToPerShard`, including the
+idempotent-reboot assertion.)
 
 Index writes are **decoupled from the commit hot path**: commits/evictions set a
-per-shard dirty flag, and one background goroutine flushes the merged index at
-most once per **5s** (debounced), plus a final synchronous flush on `Close`. On
-load, every persisted entry is re-homed to its shard by hash and **re-validated
-against its blob's on-disk size**; a missing or size-mismatched blob is dropped.
-The persisted format is a flat list of `ObjectMeta`, so an index written by a
-different shard count (or a pre-sharding build) still loads correctly.
+per-shard dirty flag, and one background goroutine flushes dirty shards at most once
+per **5s** (debounced), plus a final synchronous flush of **every** shard on
+`Close`. On load, every persisted entry is **re-validated against its blob's on-disk
+size**; a missing or size-mismatched blob is dropped.
 
-A crash between flushes costs at most a re-fetch of the affected objects — never
-a stale or corrupt hit. `Stats().DiskPersistErrors` (from `DiskTier.PersistErrors`)
-counts failed background flushes; a growing value is worth alerting on.
+### Durability contract
+
+**cadish's disk tier is a cache, not a store of record.** It is tuned for
+throughput: nothing on the data path is `fsync`ed — not blobs, not index files — and
+blob integrity is checked by **size only** (no per-blob content checksum). That is a
+deliberate trade: a caching proxy sustaining GB/s of writes cannot afford a sync per
+object, and every object is by definition re-fetchable from an origin.
+
+What survives what:
+
+| Event | Blobs | Index |
+|---|---|---|
+| **Clean shutdown** (`Close`) | Every committed blob is a fully-written, atomically-renamed file whose size matches its index entry. | `Close` force-writes every shard file, so the complete current state is on disk. |
+| **Process crash** (SIGKILL, panic — no power loss) | The OS page cache survives the process, so committed blobs are intact; commit renames a blob into place only after it is fully written, so a committed blob is never partial. | At most **5s** stale. A lost index update costs a **re-fetch only** — never a stale, missing, or corrupt hit (load re-validates every blob against its recorded size). |
+| **Power loss** (or a host/kernel crash that drops the page cache) | **Not guaranteed.** Un-flushed writes may be lost. A blob whose write was in flight is a `wip-` orphan, reaped at boot and never indexed. A committed blob's content matches its size unless the filesystem loses the already-renamed data (content corruption that preserves size is out of scope — integrity is size-only). | A torn (partial) shard index file fails its CRC and is dropped: **that shard's objects re-fetch** on next lookup; every other shard loads intact. |
+
+The worst realistic outcome is therefore bounded: after a power loss, at most the
+objects of any torn-index shard (plus any un-flushed recent writes) re-fetch from
+the origin. Before the per-shard + CRC design, a single torn write to the one merged
+`index.json` was a JSON parse error that dropped the **entire** cache index.
+(Covered by `TestTornIndexWriteDetectedByCRC` and
+`TestCorruptOneShardFileDropsOnlyThatShard`.)
+
+> **Operational rule: do not put data in cadish's cache that you cannot re-fetch
+> from an origin.** The disk tier trades power-loss durability for throughput by
+> design. It is safe to lose — the only cost of a loss is origin re-fetches, never
+> incorrect served bytes.
+
+`Stats().DiskPersistErrors` (from `DiskTier.PersistErrors`) counts failed background
+flushes; a growing value means the on-disk index is going stale (more would re-fetch
+on a crash) and is worth alerting on.
 
 ## Not in this package
 
@@ -129,7 +187,7 @@ type RouterConfig struct {
     DiskDir              string            // directory backing the disk tier
     SmallObjectThreshold int64             // known-size objects <= this (non-RAM-ext) go to RAM
     RAMMaxObjectBytes    int64             // per-object RAM buffer cap (0 -> 64 MiB default)
-    RAMInflightBudget    int64             // total concurrent RAM buffering (0 -> RAMMaxBytes)
+    RAMInflightBudget    int64             // total concurrent RAM buffering (0 -> RAMMaxBytes/4; clamped <= RAMMaxBytes)
     TierExtensions       map[string]string // per-ext default placement (".mp4" -> "ram"|"disk"); a storage rule overrides
 }
 

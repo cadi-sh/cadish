@@ -53,11 +53,35 @@ func splitRE2Flags(src string) (pattern string, jsFlags string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
+	// F11: RE2 `i` case-folds the FULL Unicode range (K↔k↔Kelvin-sign, Σ↔σ↔ς, İ/ı, …), but
+	// the JS `i` flag WITHOUT `u` folds only ASCII A-Z↔a-z. So a case-insensitive pattern that
+	// carries ANY non-ASCII byte would UNDER-match at the edge (a `(?i)` gate the Go server
+	// matches, the edge misses) — and adding `u` blindly can turn a legal RE2 pattern into a JS
+	// SyntaxError. Mark such a pattern untranslatable and DELEGATE it to the Go server (RE2),
+	// the edge's fail-closed path: the edge then NEVER under-matches a `(?i)` gate — it either
+	// matches identically (ASCII-only, kept edge-native with JS `i`) or delegates to the correct
+	// engine. Only a LEADING `(?i)` reaches here with an `i` in js; a mid-pattern/scoped `(?i)`
+	// is already delegated by hasInlineFlagGroup, so this covers the one edge-native `i` path.
+	if strings.ContainsRune(js, 'i') && containsNonASCII(rest) {
+		return "", "", false
+	}
 	// The remainder must not itself carry another inline flag group JS can't handle.
 	if hasInlineFlagGroup(rest) {
 		return "", "", false
 	}
 	return rest, js, true
+}
+
+// containsNonASCII reports whether s has any byte >= 0x80 — i.e. any non-ASCII byte, where
+// RE2 Unicode case-folding under `(?i)` can differ from the JS `i` flag's ASCII-only fold
+// (F11). A byte-wise scan is correct: every byte of a multi-byte UTF-8 rune is >= 0x80.
+func containsNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 // isLeadingFlagGroup reports whether src OPENS with a global inline flag group

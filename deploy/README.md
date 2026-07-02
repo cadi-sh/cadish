@@ -237,9 +237,11 @@ production VCL needed a vmod for.
 
 ### RBAC (least privilege)
 
-cadish needs only `get/list/watch` on `discovery.k8s.io/endpointslices` — never
-write, never secrets, never pods, never services (named ports are read from the
-EndpointSlices' own port list). Apply the ready-made manifest (creates the
+cadish needs only `get/list/watch` on `discovery.k8s.io/endpointslices` and
+`services` — never write, never secrets, never pods. (Named ports are read from the
+EndpointSlices' own port list; the Service spec is needed to pick the right port of
+a **multi-port** Service referenced by port **number**, since slices key ports by
+name.) Apply the ready-made manifest (creates the
 `cadish-resolver` ServiceAccount + a read-only ClusterRole/binding in the `cadish`
 namespace):
 
@@ -293,8 +295,8 @@ cadish run --kubeconfig /etc/cadish/kubeconfig
 ```
 
 Precedence is `--kubeconfig` > `KUBECONFIG` > in-cluster > `~/.kube/config`. The
-token only grants `get/list/watch` on endpointslices, so a leaked kubeconfig
-cannot mutate the cluster or read secrets.
+token only grants `get/list/watch` on endpointslices and services, so a leaked
+kubeconfig cannot mutate the cluster or read secrets.
 
 ## Ingress-controller mode (`cadish ingress`)
 

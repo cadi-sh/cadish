@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,7 +15,9 @@ import (
 	"github.com/cadi-sh/cadish/internal/ingress"
 	"github.com/cadi-sh/cadish/internal/k8s"
 	"github.com/cadi-sh/cadish/internal/lb"
+	"github.com/cadi-sh/cadish/internal/safe"
 	"github.com/cadi-sh/cadish/internal/tlsacme"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
@@ -28,6 +31,17 @@ import (
 const (
 	// defaultDebounce coalesces a burst of watch events into one reconcile.
 	defaultDebounce = 250 * time.Millisecond
+	// periodicResync is the level-triggered safety-net cadence: with informer resync at 0
+	// nothing re-runs reconcile between watch events, so a dropped status/config write (or a
+	// stale-lister UpdateStatus conflict) would never self-heal until the next spec change.
+	// A periodic poke re-reconciles so status conflicts retry and config re-applies. It also
+	// re-writes status (status is written from reconcile), mirroring the Ingress status
+	// writer's 30s re-publish backstop.
+	periodicResync = 30 * time.Second
+	// periodicResyncMax caps the exponential backoff applied to periodicResync while the
+	// previous reconcile keeps FAILING, so a persistently-broken config is retried at a
+	// bounded (not debounce-fast) cadence rather than hammered.
+	periodicResyncMax = 5 * time.Minute
 )
 
 // Applier is the swap seam the controller drives: *server.Server satisfies it via
@@ -110,7 +124,31 @@ type Controller struct {
 	lastErr     string
 	isLeader    atomic.Bool
 
+	// reconcileFailures counts CONSECUTIVE failing reconciles (snapshot error, un-salvageable
+	// compile, failed ApplyConfig). It drives the periodic safety-net backoff and resets to 0
+	// on the first success/no-op. Touched only from the single reconcile goroutine.
+	reconcileFailures int
+	// resyncBase/resyncMax are the safety-net cadence and its backoff cap (defaults from the
+	// consts; overridable in tests). Set once in New, read from the Run goroutine.
+	resyncBase time.Duration
+	resyncMax  time.Duration
+
+	// salvageCache memoizes per-site salvage compile results keyed by site name (host) so a
+	// STANDING bad site fragment does not re-pay an isolated compile every poke. The cached
+	// text is compared to detect a changed fragment (→ recompile). Rebuilt each salvage to
+	// bound it to the current site set. salvageProbes counts the isolated compiles actually
+	// run (test observability for the cache hit path). Touched only from reconcile.
+	salvageCache  map[string]salvageEntry
+	salvageProbes int
+
 	nsSet map[string]bool // resolved from opts.Namespaces (nil ⇒ all)
+}
+
+// salvageEntry is one cached per-site isolated-compile result: the rendered site text and
+// whether it compiled (base + that site alone).
+type salvageEntry struct {
+	text string
+	ok   bool
 }
 
 // Stats is a point-in-time snapshot of the controller's reconcile state.
@@ -181,6 +219,9 @@ func New(cs kubernetes.Interface, gwcs gwclient.Interface, applier Applier, base
 		secLister:      cf.Core().V1().Secrets().Lister(),
 		svcLister:      cf.Core().V1().Services().Lister(),
 		changes:        make(chan struct{}, 1),
+		resyncBase:     periodicResync,
+		resyncMax:      periodicResyncMax,
+		salvageCache:   map[string]salvageEntry{},
 		nsSet:          nsSet,
 	}
 	// The live server can accept BYO Secret certs (the SAME path Ingress uses); a
@@ -240,9 +281,24 @@ func (c *Controller) Run(ctx context.Context) error {
 		UpdateFunc: func(any, any) { c.poke() },
 		DeleteFunc: func(any) { c.poke() },
 	}
-	for _, inf := range []cache.SharedIndexInformer{classInf, gwInf, routeInf, grantInf, secInf, svcInf} {
+	for _, inf := range []cache.SharedIndexInformer{classInf, gwInf, routeInf, grantInf, secInf} {
 		_, _ = inf.AddEventHandler(h)
 	}
+	// The Service informer pokes on Add/Delete (a backendRef's Service appearing/vanishing
+	// flips GW1 BackendNotFound) but an UPDATE only re-reconciles when spec.Ports changed —
+	// the only Service field the gateway translation consults (existence + numeric-port→name
+	// resolution, CAD-11). Status writes (LB address), annotation/label churn, and other
+	// cluster-wide Service updates leave the rendered config byte-identical, so poking on them
+	// wastes a full reconcile. Mirrors the Layer-1 resolver's Service filter (k8s/client.go).
+	_, _ = svcInf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(any) { c.poke() },
+		UpdateFunc: func(oldO, newO any) {
+			if serviceUpdateNeedsReconcile(oldO, newO) {
+				c.poke()
+			}
+		},
+		DeleteFunc: func(any) { c.poke() },
+	})
 
 	c.gwFactory.Start(ctx.Done())
 	c.coreFactory.Start(ctx.Done())
@@ -250,8 +306,9 @@ func (c *Controller) Run(ctx context.Context) error {
 		return fmt.Errorf("gateway: informer caches failed to sync")
 	}
 
-	// The leader-elected status writer runs ALONGSIDE serving and never gates it.
-	go c.runStatusWriter(ctx)
+	// The leader-elected status writer runs ALONGSIDE serving and never gates it. Panic-
+	// isolated so a crash in the status writer can't take the controller process down (F5).
+	safe.Go(c.log, "gateway.statusWriter", func() { c.runStatusWriter(ctx) })
 
 	c.reconcile(ctx)
 
@@ -259,16 +316,55 @@ func (c *Controller) Run(ctx context.Context) error {
 	if !timer.Stop() {
 		<-timer.C
 	}
+	resync := time.NewTimer(c.nextResync())
+	defer resync.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
 		case <-c.changes:
 			timer.Reset(c.debounce)
 		case <-timer.C:
 			c.reconcile(ctx)
+		case <-resync.C:
+			// Level-triggered safety net: re-poke a reconcile so a dropped status/config write
+			// (or a stale-lister UpdateStatus conflict) self-heals even with NO watch events.
+			// The interval backs off while reconcile keeps failing and returns to base on
+			// success (nextResync). Not leader-gated — config apply runs on every replica.
+			c.poke()
+			resync.Reset(c.nextResync())
 		}
 	}
+}
+
+// nextResync returns the safety-net interval for the next periodic poke: resyncBase while
+// healthy, doubling per consecutive failed reconcile up to resyncMax. Read from the Run
+// goroutine, which is also the only writer of reconcileFailures (via reconcile).
+func (c *Controller) nextResync() time.Duration {
+	d := c.resyncBase
+	for i := 0; i < c.reconcileFailures; i++ {
+		d *= 2
+		if d >= c.resyncMax {
+			return c.resyncMax
+		}
+	}
+	return d
+}
+
+// serviceUpdateNeedsReconcile reports whether a Service UPDATE event should re-reconcile.
+// Only spec.Ports matters to gateway translation (existence for GW1 BackendNotFound, plus
+// numeric-port→name resolution, CAD-11); status writes (LB address), annotation/label churn,
+// and other cluster-wide Service updates leave the rendered config byte-identical. Mirrors
+// the Layer-1 resolver's Service filter (k8s/client.go). A non-Service object (defensive,
+// e.g. a tombstone) reconciles rather than silently swallowing the event.
+func serviceUpdateNeedsReconcile(oldO, newO any) bool {
+	oldS, okOld := oldO.(*corev1.Service)
+	newS, okNew := newO.(*corev1.Service)
+	if !okOld || !okNew {
+		return true
+	}
+	return !reflect.DeepEqual(oldS.Spec.Ports, newS.Spec.Ports)
 }
 
 // poke signals a pending change (non-blocking — the channel is a 1-slot coalescer).
@@ -322,11 +418,37 @@ func (c *Controller) snapshot() (Inputs, error) {
 // On any compile/apply error the last good config stays live. A site that breaks the
 // combined compile is dropped alone (graceful degradation), mirroring the Ingress
 // controller's salvage so one bad HTTPRoute never freezes all routing.
+// reconcile runs one reconcile and records whether it succeeded so the periodic safety-net
+// ticker can back off on persistent failure (nextResync). The reconcile body is reconcileOnce.
 func (c *Controller) reconcile(ctx context.Context) {
+	// Panic isolation (F5, highest blast radius): reconcileOnce processes untrusted tenant
+	// Gateway/HTTPRoute specs on the Run loop's goroutine, so an unrecovered crash takes the
+	// whole controller (and any co-located data plane) down. Contain it — count it as a
+	// failed reconcile so the safety-net backoff still applies — rather than crashing.
+	defer func() {
+		if v := recover(); v != nil {
+			c.reconcileFailures++
+			safe.LogRecovered(c.log, "gateway.reconcile", v)
+		}
+	}()
+	err := c.reconcileOnce(ctx)
+	if err != nil {
+		c.reconcileFailures++
+	} else {
+		c.reconcileFailures = 0
+	}
+}
+
+// reconcileOnce snapshots the listers, renders the Cadishfile, applies it, and writes
+// status. It returns a non-nil error when the reconcile FAILED to apply the config
+// (snapshot error, un-salvageable compile, failed ApplyConfig) so reconcile can drive the
+// safety-net backoff; a best-effort status-write failure is not counted (those retry via
+// RetryOnConflict and the periodic poke).
+func (c *Controller) reconcileOnce(ctx context.Context) error {
 	in, err := c.snapshot()
 	if err != nil {
 		c.log.Error("gateway: snapshot", "err", err)
-		return
+		return err
 	}
 	c.mu.Lock()
 	base := c.base
@@ -336,9 +458,9 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// the pure translator so HTTPS listeners are programmed only for a usable cert that
 	// covers the listener hostname (F10). The validated PEM is injected via the SAME
 	// Server.SetDynamicCerts side-channel the Ingress controller uses.
-	gate := newTLSSecretGate(c.secLister)
-	in.secretUsable = gate.usable
-	in.certCovers = gate.covers
+	gate := k8s.NewTLSSecretGate(c.secLister)
+	in.secretUsable = gate.Usable
+	in.certCovers = gate.Covers
 
 	// Service existence gate (GW1): a backendRef to a Service that does not exist is
 	// BackendNotFound. The Service lister is the SAME informer-backed read the RBAC already
@@ -380,7 +502,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 				c.log.Error("gateway: generated config did not compile and could not be salvaged; keeping last good", "err", cerr)
 				c.setLastErr(cerr)
 				c.writeStatus(ctx, in, res)
-				return
+				return cerr
 			}
 			c.log.Warn("gateway: dropped non-compiling site(s) and applied the rest", "dropped", len(dropped))
 			cfg, combined = salvaged, salvagedText
@@ -389,7 +511,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 			c.log.Error("gateway: ApplyConfig failed; keeping last good", "err", aerr)
 			c.setLastErr(aerr)
 			c.writeStatus(ctx, in, res)
-			return
+			return aerr
 		}
 		c.mu.Lock()
 		c.lastGood = combined
@@ -407,6 +529,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// Status is written every reconcile (even on a no-op routing swap) so a status-only
 	// change (e.g. a new GatewayClass) is reflected. Status writing never gates serving.
 	c.writeStatus(ctx, in, res)
+	return nil
 }
 
 // salvageCompile compiles each rendered site in isolation (base + that one site) and
@@ -414,17 +537,29 @@ func (c *Controller) reconcile(ctx context.Context) {
 // a nil config when even the salvaged config does not compile (broken base globals).
 func (c *Controller) salvageCompile(base string, sites []ingress.RenderedSite, opts config.LoadOptions) (*config.Config, string, []ingress.RenderedSite) {
 	var good, dropped []ingress.RenderedSite
+	// Rebuild the cache fresh each salvage so it is bounded to the CURRENT site set (gone
+	// sites are pruned); reuse the prior result for any site whose rendered text is unchanged
+	// so a STANDING bad fragment does not re-pay an isolated compile every poke.
+	old := c.salvageCache
+	fresh := make(map[string]salvageEntry, len(sites))
 	for _, s := range sites {
-		probe, perr := config.LoadStringWithOptions("<gateway-site>", ingress.CombineSites(base, s.Text), opts)
-		if probe != nil {
-			_ = probe.Close()
+		e, hit := old[s.Host]
+		if !hit || e.text != s.Text {
+			c.salvageProbes++
+			probe, perr := config.LoadStringWithOptions("<gateway-site>", ingress.CombineSites(base, s.Text), opts)
+			if probe != nil {
+				_ = probe.Close()
+			}
+			e = salvageEntry{text: s.Text, ok: perr == nil}
 		}
-		if perr != nil {
+		fresh[s.Host] = e
+		if e.ok {
+			good = append(good, s)
+		} else {
 			dropped = append(dropped, s)
-			continue
 		}
-		good = append(good, s)
 	}
+	c.salvageCache = fresh
 	salvagedText := ingress.CombineSites(base, joinRendered(good))
 	cfg, err := config.LoadStringWithOptions("<gateway>", salvagedText, opts)
 	if err != nil {
@@ -454,14 +589,14 @@ func (c *Controller) setLastErr(err error) {
 // injectDynamicCerts hot-swaps the live TLS manager's BYO dynamic cert set from the
 // keypairs the gate validated this reconcile (no Secret re-read). No-op when the applier
 // has no TLSInjector (a bare-Applier test fake) — Gateway BYO-Secret TLS is then inactive.
-func (c *Controller) injectDynamicCerts(refs []SecretRef, gate *tlsSecretGate) {
+func (c *Controller) injectDynamicCerts(refs []SecretRef, gate *k8s.TLSSecretGate) {
 	if c.tlsInj == nil {
 		return
 	}
 	var certs []tlsacme.DynamicCert
 	for _, ref := range refs {
-		if pem, ok := gate.good[ref.Namespace+"/"+ref.Name]; ok {
-			certs = append(certs, tlsacme.DynamicCert{Hosts: ref.Hosts, CertPEM: pem.cert, KeyPEM: pem.key})
+		if pem, ok := gate.Good(ref.Namespace, ref.Name); ok {
+			certs = append(certs, tlsacme.DynamicCert{Hosts: ref.Hosts, CertPEM: pem.Cert, KeyPEM: pem.Key})
 		}
 	}
 	if err := c.tlsInj.SetDynamicCerts(certs); err != nil {

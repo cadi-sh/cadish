@@ -86,11 +86,11 @@ type genIR struct {
 // never silently lose coverage of a newly-projected field.
 //
 // SCOPE (deliberately the high-value set, per the audit-followup brief):
-//   - every MATCHER kind the projector emits (edgeKindName in pipeline/edgeview.go),
+//   - every MATCHER kind the projector emits (matcherKindKeyword in pipeline/view.go),
 //     except the server-only `ip` kind, which is NEVER projected to the worker by
 //     design (it would project as the sentinel "server-only-ip"); requiring a fixture
 //     for it would be wrong.
-//   - every cache-key TOKEN kind the projector emits (toEdgeKeyToken).
+//   - every cache-key TOKEN kind the projector emits (keyToken.factView).
 //   - every DELEGATED directive kind the projector can record (edgeir.go Delegated{}).
 //
 // It does NOT attempt full reflective field coverage of the EdgeIR struct (TTL/storage
@@ -100,14 +100,14 @@ type genIR struct {
 func TestEveryProjectableKindHasFixture(t *testing.T) {
 	// --- the sets the projector can emit (kept next to the projector's switches) ---
 
-	// Matcher kinds: the non-sentinel results of pipeline.edgeKindName. `ip` is omitted
+	// Matcher kinds: the non-sentinel results of pipeline.matcherKindKeyword. `ip` is omitted
 	// on purpose — it is server-only and never reaches the worker IR.
 	wantMatcherKinds := []string{
 		"path", "path_regex", "host", "host_regex", "header", "method", "upstream",
 		"content_type", "resp_header", "cookie", "cookie_json", "header_json", "set_cookie",
 		"classify", "geo", "query_present", "query", "all",
 	}
-	// Cache-key token kinds: the Kind values of pipeline.toEdgeKeyToken.
+	// Cache-key token kinds: the Kind values of pipeline.keyToken.factView.
 	wantTokenKinds := []string{
 		"method", "host", "path", "url", "query", "query_allow", "query_strip", "header", "sticky",
 		"device", "geo", "geo.continent", "geo.region", "normalize", "classify",
@@ -363,6 +363,107 @@ func jsEdgeNativeMatcherKinds(t *testing.T) map[string]bool {
 	return out
 }
 
+// tokenCaseRe extracts the cache-key token-kind switch labels from a function body's
+// `case "kind":` arms. Unlike matchOneCaseRe it allows a dot, so `geo.continent` /
+// `geo.region` are captured.
+var tokenCaseRe = regexp.MustCompile(`case "([a-z_.]+)":`)
+
+// jsRenderTokenKinds parses edge/runtime/interpreter.js and returns the set of cache-key
+// token kinds renderToken has a `case` for — the token kinds the JS edge runtime can
+// actually render. It reads the SOURCE (bounded to renderToken's body) so the gate
+// tracks the real runtime rather than a hardcoded copy that could drift.
+func jsRenderTokenKinds(t *testing.T) map[string]bool {
+	t.Helper()
+	path := filepath.Join("..", "..", "edge", "runtime", "interpreter.js")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read interpreter.js: %v", err)
+	}
+	src := string(data)
+	const marker = "function renderToken("
+	start := indexAfter(src, marker)
+	if start < 0 {
+		t.Fatal("could not find renderToken in interpreter.js")
+	}
+	// Bound to renderToken's body: cut at the next top-level function so unrelated
+	// `case` labels (e.g. in sha256/normalize helpers below) are not miscounted.
+	body := src[start:]
+	if end := indexAfter(src[start+len(marker):], "\nfunction "); end >= 0 {
+		body = src[start : start+len(marker)+end]
+	}
+	out := map[string]bool{}
+	for _, m := range tokenCaseRe.FindAllStringSubmatch(body, -1) {
+		out[m[1]] = true
+	}
+	if len(out) == 0 {
+		t.Fatal("extracted zero token kinds from renderToken — the parser is broken")
+	}
+	return out
+}
+
+// goKeyTokenKindRe extracts the `Kind: "..."` string literals from keyToken.factView's
+// body — the token kinds the Go projector can EMIT into the edge IR.
+var goKeyTokenKindRe = regexp.MustCompile(`Kind:\s*"([a-z_.]+)"`)
+
+// goKeyTokenKinds parses internal/pipeline/view.go and returns the set of cache-key
+// token kinds keyToken.factView() emits. It reads the SOURCE (bounded to that method's
+// body) rather than a hardcoded list, so a newly-added token kind is picked up
+// automatically and checked for a matching JS renderToken case.
+func goKeyTokenKinds(t *testing.T) map[string]bool {
+	t.Helper()
+	path := filepath.Join("..", "..", "internal", "pipeline", "view.go")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read view.go: %v", err)
+	}
+	src := string(data)
+	const marker = "func (t keyToken) factView()"
+	start := indexAfter(src, marker)
+	if start < 0 {
+		t.Fatal("could not find keyToken.factView() in view.go")
+	}
+	body := src[start:]
+	if end := indexAfter(src[start+len(marker):], "\nfunc "); end >= 0 {
+		body = src[start : start+len(marker)+end]
+	}
+	out := map[string]bool{}
+	for _, m := range goKeyTokenKindRe.FindAllStringSubmatch(body, -1) {
+		out[m[1]] = true
+	}
+	if len(out) == 0 {
+		t.Fatal("extracted zero token kinds from keyToken.factView() — the parser is broken")
+	}
+	return out
+}
+
+// TestEveryKeyTokenKindRenderedInJS is the cache-key-token mirror of the matcher gate
+// (TestNoUnrepresentableMatcherProjected): every cache-key token kind the Go projector
+// can EMIT (keyToken.factView's `Kind:` literals) MUST have a matching `case` in the JS
+// renderToken switch. Without this, a newly-added Go token kind would fall through JS
+// renderToken's final `return ""` — silently rendering to the empty string at the edge
+// and producing a DIFFERENT cache key than the Go server (split cache / cross-runtime
+// misses, never a loud failure). Both sides are read from source, so the gate cannot
+// drift from a hardcoded copy.
+func TestEveryKeyTokenKindRenderedInJS(t *testing.T) {
+	goKinds := goKeyTokenKinds(t)
+	jsKinds := jsRenderTokenKinds(t)
+	for k := range goKinds {
+		if !jsKinds[k] {
+			t.Errorf("Go cache-key token kind %q (keyToken.factView) has NO `case` in JS renderToken — "+
+				"it would fall through to `return \"\"` at the edge, diverging the cache key from the Go server. "+
+				"Add a `case %q:` arm in edge/runtime/interpreter.js renderToken.", k, k)
+		}
+	}
+	// Inverse: a JS renderToken case with no Go emitter is dead code — flag it so the two
+	// switches stay a genuine bijection (a mismatch is a maintenance smell, not a leak).
+	for k := range jsKinds {
+		if !goKinds[k] {
+			t.Errorf("JS renderToken has a `case %q:` the Go projector never emits (keyToken.factView has no "+
+				"matching `Kind: %q`) — remove the dead JS arm or add the Go emitter.", k, k)
+		}
+	}
+}
+
 func indexAfter(s, sub string) int {
 	i := bytesIndex(s, sub)
 	if i < 0 {
@@ -438,7 +539,7 @@ func collectMatcherKinds(data []byte) map[string]bool {
 // matcher kind that the projector EMITS into a generated edge IR must be EITHER (a) a kind
 // the JS edge runtime can faithfully evaluate (a matchOne `case`), OR (b) an explicitly
 // server-only kind the projector marks serverOnly + delegates and the worker fails CLOSED
-// on. A kind that is neither — most dangerously the sentinel "unknown" edgeKindName emits
+// on. A kind that is neither — most dangerously the sentinel "unknown" matcherKindKeyword emits
 // for an unmapped matcherKind — means the projector grew a new matcher the edge cannot
 // represent and is silently shipping it (it would project as a kind the worker has no case
 // for, defaulting to a non-match / wrong match). This is exactly the class of bug Fix #1
@@ -464,7 +565,7 @@ func TestNoUnrepresentableMatcherProjected(t *testing.T) {
 		}
 		for k := range collectMatcherKinds(data) {
 			if k == "unknown" {
-				t.Errorf("%s projects a matcher with kind %q — edgeKindName emitted the unmapped-kind sentinel, "+
+				t.Errorf("%s projects a matcher with kind %q — matcherKindKeyword emitted the unmapped-kind sentinel, "+
 					"meaning the projector grew a matcher the edge cannot represent. Add a JS matchOne case (edge-native) "+
 					"OR add it to serverOnlyEdgeKinds (delegate + fail-closed), then update the gate.", f, k)
 				continue

@@ -32,6 +32,7 @@
       "cacheKeyRaw": false,
       "cacheKeyValue": "",
       "cacheAgeHeader": "X-CF-Cache-Age",
+      "cacheTtlRemainingHeader": "X-TTL",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -70,6 +71,7 @@
       "cacheKeyRaw": false,
       "cacheKeyValue": "",
       "cacheAgeHeader": "X-CF-Cache-Age",
+      "cacheTtlRemainingHeader": "X-TTL",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -108,6 +110,7 @@
       "cacheKeyRaw": false,
       "cacheKeyValue": "",
       "cacheAgeHeader": "X-CF-Cache-Age",
+      "cacheTtlRemainingHeader": "X-TTL",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""

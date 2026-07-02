@@ -2,8 +2,6 @@ package ingress
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
 	"hash/fnv"
 	"log/slog"
@@ -16,6 +14,7 @@ import (
 	"github.com/cadi-sh/cadish/internal/config"
 	"github.com/cadi-sh/cadish/internal/k8s"
 	"github.com/cadi-sh/cadish/internal/lb"
+	"github.com/cadi-sh/cadish/internal/safe"
 	"github.com/cadi-sh/cadish/internal/tlsacme"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -32,6 +31,17 @@ import (
 const (
 	// defaultDebounce coalesces a burst of watch events into one reconcile.
 	defaultDebounce = 250 * time.Millisecond
+	// periodicResync is the level-triggered safety-net cadence for the CONFIG apply: with
+	// informer resync at 0 nothing re-runs reconcile between watch events, so a dropped
+	// ApplyConfig would never self-heal until the next spec change. A periodic poke
+	// re-reconciles. NOTE: this is SEPARATE from the leader-elected status writer's 30s
+	// statusSyncInterval, which only re-publishes status.loadBalancer (never re-applies the
+	// config) and only runs on the leader — so it does not cover the config apply.
+	periodicResync = 30 * time.Second
+	// periodicResyncMax caps the exponential backoff applied to periodicResync while the
+	// previous reconcile keeps FAILING, so a persistently-broken config is retried at a
+	// bounded cadence rather than hammered.
+	periodicResyncMax = 5 * time.Minute
 	// isDefaultClassAnnotation marks the cluster's default IngressClass.
 	isDefaultClassAnnotation = "ingressclass.kubernetes.io/is-default-class"
 	// policyConfigMapKey is the preferred ConfigMap data key holding a policy fragment.
@@ -191,7 +201,31 @@ type Controller struct {
 	lastErr     string
 	isLeader    atomic.Bool
 
+	// reconcileFailures counts CONSECUTIVE failing reconciles (list error, un-salvageable
+	// compile, failed ApplyConfig). It drives the periodic safety-net backoff and resets to 0
+	// on the first success/no-op. Touched only from the single reconcile goroutine.
+	reconcileFailures int
+	// resyncBase/resyncMax are the safety-net cadence and its backoff cap (defaults from the
+	// consts; overridable in tests). Set once in New, read from the Run goroutine.
+	resyncBase time.Duration
+	resyncMax  time.Duration
+
+	// salvageCache memoizes per-site salvage compile results keyed by site name (host) so a
+	// STANDING bad site fragment does not re-pay an isolated compile every poke. The cached
+	// text is compared to detect a changed fragment (→ recompile). Rebuilt each salvage to
+	// bound it to the current site set. salvageProbes counts the isolated compiles actually
+	// run (test observability for the cache hit path). Touched only from reconcile.
+	salvageCache  map[string]salvageEntry
+	salvageProbes int
+
 	nsSet map[string]bool // resolved from opts.Namespaces (nil ⇒ all)
+}
+
+// salvageEntry is one cached per-site isolated-compile result: the rendered site text and
+// whether it compiled (base + that site alone).
+type salvageEntry struct {
+	text string
+	ok   bool
 }
 
 // Stats is a point-in-time snapshot of the controller's reconcile state, surfaced for
@@ -276,6 +310,9 @@ func New(cs kubernetes.Interface, applier Applier, base string, opts Config) *Co
 		secLister:         secFactory.Core().V1().Secrets().Lister(),
 		cmLister:          cmFactory.Core().V1().ConfigMaps().Lister(),
 		changes:           make(chan struct{}, 1),
+		resyncBase:        periodicResync,
+		resyncMax:         periodicResyncMax,
+		salvageCache:      map[string]salvageEntry{},
 		nsSet:             nsSet,
 		lastCertErrs:      map[string]string{},
 		lastClusterEvents: map[string]string{},
@@ -338,78 +375,9 @@ func scopedFactory(cs kubernetes.Interface, selector string, fallback informers.
 		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = selector }))
 }
 
-// certPEM is a validated BYO keypair (raw Secret bytes) carried from the per-reconcile
-// validation gate to injection so the keypair is not re-read or re-parsed in between.
-// leaf is the parsed leaf certificate, retained so the gate can answer per-host SAN
-// coverage (F10) without re-parsing.
-type certPEM struct {
-	cert, key []byte
-	leaf      *x509.Certificate
-}
-
-// tlsSecretGate validates each referenced kubernetes.io/tls Secret ONCE per reconcile.
-// usable() is the predicate passed to TLSPlan: it parses the Secret's tls.crt/tls.key
-// and reports whether it is a usable keypair. A present-but-CORRUPT Secret is reported
-// UNUSABLE, so its host falls through to ACME issuance (design D61: "absent OR unusable
-// → ACME") rather than being classified BYO and left dark. The validated PEM is cached
-// in `good` and threaded to injectDynamicCerts (no re-read, no re-parse for
-// classification); `bad` records present-but-unparseable Secrets for warning Events.
-type tlsSecretGate struct {
-	sec  corelisters.SecretLister
-	good map[string]certPEM // ns/name → validated keypair PEM
-	bad  map[string]string  // ns/name → parse error (present but corrupt)
-}
-
-func newTLSSecretGate(sec corelisters.SecretLister) *tlsSecretGate {
-	return &tlsSecretGate{sec: sec, good: map[string]certPEM{}, bad: map[string]string{}}
-}
-
-// usable reports whether ns/name is an existing Secret carrying a PARSEABLE TLS keypair.
-// It is memoized so a Secret referenced by several Ingresses is parsed only once.
-func (g *tlsSecretGate) usable(ns, name string) bool {
-	k := ns + "/" + name
-	if _, ok := g.good[k]; ok {
-		return true
-	}
-	if _, ok := g.bad[k]; ok {
-		return false
-	}
-	s, err := g.sec.Secrets(ns).Get(name)
-	if err != nil || s == nil {
-		return false // missing → ACME
-	}
-	crt, key := s.Data["tls.crt"], s.Data["tls.key"]
-	if len(crt) == 0 || len(key) == 0 {
-		return false // not a TLS Secret → ACME
-	}
-	pair, perr := tls.X509KeyPair(crt, key)
-	if perr != nil {
-		g.bad[k] = perr.Error() // present but corrupt → UNUSABLE → ACME (D61)
-		return false
-	}
-	// Parse the leaf so the gate can answer per-host SAN coverage (F10) without a
-	// re-parse. tls.X509KeyPair leaves Leaf nil; the first chain entry is the leaf.
-	var leaf *x509.Certificate
-	if len(pair.Certificate) > 0 {
-		if lf, lerr := x509.ParseCertificate(pair.Certificate[0]); lerr == nil {
-			leaf = lf
-		}
-	}
-	g.good[k] = certPEM{cert: crt, key: key, leaf: leaf}
-	return true
-}
-
-// covers reports whether the Secret ns/name's certificate SANs cover host (F10). It is
-// only ever consulted for a Secret the gate already classified usable (its leaf is in
-// `good`), so a cache miss (defensively) reports false → the host is treated as not
-// covered and falls back to ACME.
-func (g *tlsSecretGate) covers(ns, name, host string) bool {
-	pem, ok := g.good[ns+"/"+name]
-	if !ok {
-		return false
-	}
-	return certCoversHost(pem.leaf, host)
-}
+// The BYO TLS Secret validation gate (formerly a verbatim-duplicated `tlsSecretGate` here
+// and in the Gateway controller) now lives in one place: k8s.TLSSecretGate. See
+// internal/k8s/tlssecret.go.
 
 // SetLogger overrides the controller's logger (defaults to slog.Default()).
 func (c *Controller) SetLogger(l *slog.Logger) {
@@ -463,8 +431,10 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 
 	// The leader-elected status writer runs ALONGSIDE serving and never gates it
-	// (design §14 L2-5). It is a no-op when no publish service is configured.
-	go c.runStatusWriter(ctx)
+	// (design §14 L2-5). It is a no-op when no publish service is configured. Panic-
+	// isolated: a crash in the status writer must not take the whole controller process
+	// down (F5).
+	safe.Go(c.log, "ingress.statusWriter", func() { c.runStatusWriter(ctx) })
 
 	c.reconcile(ctx)
 
@@ -472,16 +442,40 @@ func (c *Controller) Run(ctx context.Context) error {
 	if !timer.Stop() {
 		<-timer.C
 	}
+	resync := time.NewTimer(c.nextResync())
+	defer resync.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
 		case <-c.changes:
 			timer.Reset(c.debounce) // coalesce bursts: each change pushes the deadline out
 		case <-timer.C:
 			c.reconcile(ctx)
+		case <-resync.C:
+			// Level-triggered safety net: re-poke a reconcile so a dropped ApplyConfig
+			// self-heals even with NO watch events. The interval backs off while reconcile
+			// keeps failing and returns to base on success (nextResync). Not leader-gated —
+			// config apply runs on every replica (unlike the leader-only status writer).
+			c.poke()
+			resync.Reset(c.nextResync())
 		}
 	}
+}
+
+// nextResync returns the safety-net interval for the next periodic poke: resyncBase while
+// healthy, doubling per consecutive failed reconcile up to resyncMax. Read from the Run
+// goroutine, which is also the only writer of reconcileFailures (via reconcile).
+func (c *Controller) nextResync() time.Duration {
+	d := c.resyncBase
+	for i := 0; i < c.reconcileFailures; i++ {
+		d *= 2
+		if d >= c.resyncMax {
+			return c.resyncMax
+		}
+	}
+	return d
 }
 
 // distinctFactories returns the unique factories among those passed (secFactory/cmFactory
@@ -511,14 +505,39 @@ func (c *Controller) poke() {
 	}
 }
 
-// reconcile snapshots the listers, renders the Cadishfile, and applies it. On any
-// compile/apply error the last good config stays live and a warning Event is emitted;
-// per-Ingress translation rejects each emit a warning Event.
+// reconcile runs one reconcile and records whether it succeeded so the periodic safety-net
+// ticker can back off on persistent failure (nextResync). The reconcile body is reconcileOnce.
 func (c *Controller) reconcile(ctx context.Context) {
+	// Panic isolation (F5, highest blast radius): reconcileOnce processes untrusted tenant
+	// Ingress specs. A panic here runs on the Run loop's goroutine, so an unrecovered crash
+	// takes the whole controller (and any co-located data plane) down. Contain it — count it
+	// as a failed reconcile so the safety-net backoff still applies — rather than crashing.
+	defer func() {
+		if v := recover(); v != nil {
+			c.reconcileFailures++
+			safe.LogRecovered(c.log, "ingress.reconcile", v)
+		}
+	}()
+	err := c.reconcileOnce(ctx)
+	if err != nil {
+		c.reconcileFailures++
+	} else {
+		c.reconcileFailures = 0
+	}
+}
+
+// reconcileOnce snapshots the listers, renders the Cadishfile, and applies it. On any
+// compile/apply error the last good config stays live and a warning Event is emitted;
+// per-Ingress translation rejects each emit a warning Event. It returns a non-nil error when
+// the reconcile FAILED to apply the config (list error, un-salvageable compile, failed
+// ApplyConfig) so reconcile can drive the safety-net backoff; a non-fatal dynamic-cert
+// injection error on an otherwise-clean apply is surfaced in Stats but not counted (routing
+// succeeded).
+func (c *Controller) reconcileOnce(ctx context.Context) error {
 	ings, err := c.ingLister.List(labels.Everything())
 	if err != nil {
 		c.log.Error("ingress: list ingresses", "err", err)
-		return
+		return err
 	}
 	c.mu.Lock()
 	base := c.base
@@ -544,8 +563,8 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// each Secret once and threads the parsed PEM to injection. Injection runs on EVERY
 	// reconcile, before the no-op routing check, so a Secret rotation hot-swaps the served
 	// cert even when the rendered routing is byte-identical.
-	gate := newTLSSecretGate(c.secLister)
-	acmeHosts, secretRefs, tlsRejects := TLSPlan(matched, gate.usable, gate.covers)
+	gate := k8s.NewTLSSecretGate(c.secLister)
+	acmeHosts, secretRefs, tlsRejects := TLSPlan(matched, gate.Usable, gate.Covers)
 	// Per-namespace ACME domain allow-list (A2): when configured, an ACME host whose
 	// OWNING namespace is not permitted that domain is excluded from the issuer HostPolicy
 	// (no `tls acme` directive is rendered for it) and surfaced as a reject Event. OFF by
@@ -564,7 +583,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// are keyed by SNI host independently of routing, and any skew self-heals on the next
 	// reconcile (injection runs every reconcile). See docs/ingress-controller.md.
 	injErr := c.injectDynamicCerts(secretRefs, gate)
-	c.emitCertErrEvents(gate.bad)
+	c.emitCertErrEvents(gate.Bad())
 	// Opt-in HTTP→HTTPS redirect for non-TLS hosts via `cadi.sh/ssl-redirect` (every
 	// reconcile; an empty set clears prior opt-ins). Independent of routing/cert apply.
 	c.injectForceRedirect(matched)
@@ -603,7 +622,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 		// A no-op reconcile means the routing already reflects the synced cluster state
 		// (lastGood is live), so the data plane is warm-ready.
 		c.markWarm()
-		return
+		return nil
 	}
 
 	loadOpts := config.LoadOptions{
@@ -628,7 +647,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 			c.setLastErr(err)
 			c.emitClusterEventDeduped(corev1.EventTypeWarning, "RenderFailed",
 				fmt.Sprintf("generated Cadishfile did not compile: %v", err))
-			return
+			return err
 		}
 		c.log.Warn("ingress: dropped non-compiling site(s) and applied the rest", "dropped", len(dropped))
 		cfg, combined = salvaged, salvagedText
@@ -643,7 +662,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 		c.emitClusterEventDeduped(corev1.EventTypeWarning, "ApplyFailed",
 			fmt.Sprintf("applying generated config failed: %v", err))
 		// ApplyConfig closes cfg on failure (Task 1 contract).
-		return
+		return err
 	}
 
 	// Routing applied cleanly. Surface a dynamic-cert injection error if there was one
@@ -662,6 +681,7 @@ func (c *Controller) reconcile(ctx context.Context) {
 	// The routing table is now built from synced listers — mark the data plane warm-ready
 	// so the reserved /.cadish/readyz probe returns 200 (idempotent on later reconciles).
 	c.markWarm()
+	return nil
 }
 
 // joinSites concatenates the rendered site blocks in order (their concatenation is the
@@ -693,17 +713,29 @@ func (c *Controller) surfaceRejects(rejects []Reject) {
 // the caller then keeps lastGood.
 func (c *Controller) salvageCompile(base string, sites []RenderedSite, opts config.LoadOptions) (*config.Config, string, []RenderedSite) {
 	var good, dropped []RenderedSite
+	// Rebuild the cache fresh each salvage so it is bounded to the CURRENT site set (gone
+	// sites are pruned); reuse the prior result for any site whose rendered text is unchanged
+	// so a STANDING bad fragment does not re-pay an isolated compile every poke.
+	old := c.salvageCache
+	fresh := make(map[string]salvageEntry, len(sites))
 	for _, s := range sites {
-		probe, perr := config.LoadStringWithOptions("<ingress-site>", Combine(base, s.Text), opts)
-		if probe != nil {
-			_ = probe.Close()
+		e, hit := old[s.Host]
+		if !hit || e.text != s.Text {
+			c.salvageProbes++
+			probe, perr := config.LoadStringWithOptions("<ingress-site>", Combine(base, s.Text), opts)
+			if probe != nil {
+				_ = probe.Close()
+			}
+			e = salvageEntry{text: s.Text, ok: perr == nil}
 		}
-		if perr != nil {
+		fresh[s.Host] = e
+		if e.ok {
+			good = append(good, s)
+		} else {
 			dropped = append(dropped, s)
-			continue
 		}
-		good = append(good, s)
 	}
+	c.salvageCache = fresh
 	salvagedText := Combine(base, joinSites(good))
 	cfg, err := config.LoadStringWithOptions("<ingress>", salvagedText, opts)
 	if err != nil {
@@ -812,14 +844,14 @@ func (c *Controller) injectForceRedirect(matched []*networkingv1.Ingress) {
 }
 
 // the applier cannot accept dynamic certs (a bare-Applier test fake).
-func (c *Controller) injectDynamicCerts(refs []SecretRef, gate *tlsSecretGate) error {
+func (c *Controller) injectDynamicCerts(refs []SecretRef, gate *k8s.TLSSecretGate) error {
 	if c.tlsInj == nil {
 		return nil
 	}
 	var certs []tlsacme.DynamicCert
 	for _, ref := range refs {
-		if pem, ok := gate.good[ref.Namespace+"/"+ref.Name]; ok {
-			certs = append(certs, tlsacme.DynamicCert{Hosts: ref.Hosts, CertPEM: pem.cert, KeyPEM: pem.key})
+		if pem, ok := gate.Good(ref.Namespace, ref.Name); ok {
+			certs = append(certs, tlsacme.DynamicCert{Hosts: ref.Hosts, CertPEM: pem.Cert, KeyPEM: pem.Key})
 		}
 	}
 	if err := c.tlsInj.SetDynamicCerts(certs); err != nil {

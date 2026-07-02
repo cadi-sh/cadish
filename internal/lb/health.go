@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // maxWindow bounds the health `window N` sample count. newHealthFSM allocates a
@@ -24,16 +25,18 @@ type Doer interface {
 // healthFSM is the pure health state machine for one backend. It keeps a sliding
 // window of the last `window` probe outcomes and flips state on `threshold`:
 // a backend goes UP once it has `threshold` successes within the window, and
-// DOWN once it has `threshold` failures within the window. It holds no locks and
-// no clock — the caller serializes access and decides when to record — so it is
-// trivially unit-testable.
+// DOWN once it has `threshold` failures within the window. The window bookkeeping
+// (results/idx/filled) is NOT synchronized — the caller serializes record via the
+// backend mutex. The up/down flag alone is an atomic.Bool so healthy() can be read
+// LOCK-FREE off the request hot path (pickLeastConn calls eligible for every backend
+// per request); writes still happen under the caller's lock.
 type healthFSM struct {
 	window    int
 	threshold int
 	results   []bool // ring buffer of recent outcomes (true = success)
 	idx       int    // next write position
 	filled    int    // number of valid entries (<= window)
-	up        bool
+	up        atomic.Bool
 }
 
 // newHealthFSM builds the FSM. startUp is the initial state: an upstream with no
@@ -49,15 +52,18 @@ func newHealthFSM(window, threshold int, startUp bool) *healthFSM {
 	if threshold > window {
 		threshold = window
 	}
-	return &healthFSM{
+	f := &healthFSM{
 		window:    window,
 		threshold: threshold,
 		results:   make([]bool, window),
-		up:        startUp,
 	}
+	f.up.Store(startUp)
+	return f
 }
 
-// record adds one probe outcome and returns whether the up/down state changed.
+// record adds one probe outcome and returns whether the up/down state changed. The
+// caller MUST hold the backend mutex (record mutates the unsynchronized window); the
+// up flag is stored atomically so a concurrent lock-free healthy() read is race-clean.
 func (f *healthFSM) record(success bool) (changed bool) {
 	f.results[f.idx] = success
 	f.idx = (f.idx + 1) % f.window
@@ -72,20 +78,22 @@ func (f *healthFSM) record(success bool) (changed bool) {
 			fail++
 		}
 	}
+	up := f.up.Load()
 	switch {
-	case !f.up && succ >= f.threshold:
-		f.up = true
+	case !up && succ >= f.threshold:
+		f.up.Store(true)
 		return true
-	case f.up && fail >= f.threshold:
-		f.up = false
+	case up && fail >= f.threshold:
+		f.up.Store(false)
 		return true
 	default:
 		return false
 	}
 }
 
-// healthy reports the current state.
-func (f *healthFSM) healthy() bool { return f.up }
+// healthy reports the current state. It is a LOCK-FREE atomic read, safe to call off
+// the request hot path (eligible) without the backend mutex.
+func (f *healthFSM) healthy() bool { return f.up.Load() }
 
 // probe runs one active health check against base (the backend's endpoint base
 // URL) using the spec and Doer, then folds the outcome into the FSM. A success
@@ -93,7 +101,12 @@ func (f *healthFSM) healthy() bool { return f.up }
 // list, or 2xx/3xx class — see HealthSpec.Matches); any transport error or other
 // status is a failure. It returns whether the health state changed. probe holds
 // mu for the duration so concurrent probers/readers stay race-clean.
-func probe(ctx context.Context, doer Doer, base string, spec *HealthSpec, mu *sync.Mutex, fsm *healthFSM) (changed bool) {
+//
+// host is the Host header to send, resolved by the caller through the CAD-44
+// defaulting chain (Config.probeHost). "" leaves req.Host as the Go default (the
+// base URL host) — the historical behavior — so a probe against an IP-fronted vhost
+// does not accidentally carry a bogus Host.
+func probe(ctx context.Context, doer Doer, base, host string, spec *HealthSpec, mu *sync.Mutex, fsm *healthFSM) (changed bool) {
 	method := strings.ToUpper(spec.Method)
 	if method == "" {
 		method = http.MethodGet
@@ -110,6 +123,11 @@ func probe(ctx context.Context, doer Doer, base string, spec *HealthSpec, mu *sy
 	success := false
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err == nil {
+		if host != "" {
+			// Override the Host header (and, for HTTP/1.1, the request-line authority)
+			// so a name-based-vhost origin addressed by IP routes to the right site.
+			req.Host = host
+		}
 		resp, derr := doer.Do(req)
 		if derr == nil {
 			// Drain+close so the keep-alive connection can be reused.

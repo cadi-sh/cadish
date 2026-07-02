@@ -17,8 +17,11 @@ func (r resolver) ResolveEndpoints(_ context.Context, service, namespace, port s
 	return r.c.Cache().Endpoints(namespace, service, port)
 }
 
-// Watch registers onChange to fire only for this (service, namespace)'s changes and
-// returns a cancel func that deregisters the underlying client listener (FIX 4).
+// Watch registers onChange to fire only for this (service, namespace)'s changes —
+// EndpointSlice events AND Service spec.Ports events (a numeric reference to a
+// multi-port Service resolves through the Service spec, so a port renumber/rename
+// changes the answer without the slices moving, CAD-11) — and returns a cancel func
+// that deregisters the underlying client listener (FIX 4).
 func (r resolver) Watch(service, namespace string, onChange func()) (cancel func()) {
 	return r.c.OnServiceChange(func(ns, svc string) {
 		if ns == namespace && svc == service {

@@ -92,6 +92,8 @@ func (c Config) fingerprint() string {
 		b.WriteString(strconv.Itoa(h.Window))
 		b.WriteString("|")
 		b.WriteString(strconv.Itoa(h.Threshold))
+		b.WriteString("|")
+		b.WriteString(h.Host)
 	}
 	b.WriteString(sep)
 

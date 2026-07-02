@@ -763,6 +763,175 @@ await test("Fix A: returned 403 is salvaged from a within-max_stale cached copy 
   assert.equal(await r.text(), "GOOD", "served the stale body, not the 403");
 });
 
+// CAD-7: the max_stale/salvage peek paths must apply the SAME Accept-Encoding guard the
+// HIT path applies — a stored gzip copy is NOT servable to a client whose Accept-Encoding
+// does not accept gzip (the key does not partition by encoding), even during an outage.
+// The salvage is skipped and the chain falls through to on_error/502, mirroring the Go
+// server's serveFromCache clientAcceptsEncoding guard on its max_stale path.
+await test("CAD-7: a gzip salvage copy is NOT served to a client that cannot decode it (on_error instead)", async () => {
+  clock.t = 1_000_000;
+  const cache = freshCache();
+  // Prime a gzip-encoded 200 copy, then advance past grace but within max_stale.
+  const ok = originStub(200, { "Content-Type": "text/html", "Content-Encoding": "gzip" }, "GZBYTES");
+  const pctx = mockCtx();
+  await handle(shopReq("/api/users", { headers: { "Accept-Encoding": "gzip" } }), {}, pctx, { ir: OUTAGE_IR, cache, fetchImpl: ok, originBase: "http://o" });
+  await pctx.drain();
+  clock.t += 10 * 3600 * 1000; // ttl 1m + grace 5m < age < +24h max_stale
+
+  // Returned-5xx outage, client WITHOUT gzip: the salvage is skipped → on_error fires.
+  const boom = originStub(503, {}, "boom");
+  const a = await handle(shopReq("/api/users"), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: boom, originBase: "http://o" });
+  assert.equal(a.status, 503, "identity-only client must NOT be salvaged the gzip copy (on_error instead)");
+  assert.equal(await a.text(), "api maintenance", "served the on_error synthetic, never the undecodable gzip body");
+
+  // THROWN transport outage, client WITHOUT gzip: same guard on the transport-error peek.
+  const down = async () => { throw new Error("origin down"); };
+  const b = await handle(shopReq("/api/users"), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: down, originBase: "http://o" });
+  assert.equal(b.status, 503, "thrown-failure salvage must apply the same encoding guard");
+  assert.equal(await b.text(), "api maintenance", "on_error, not the gzip body");
+
+  // Control: a gzip-accepting client IS salvaged the stored copy (the guard never over-blocks).
+  const c = await handle(shopReq("/api/users", { headers: { "Accept-Encoding": "gzip" } }), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: boom, originBase: "http://o" });
+  assert.equal(c.status, 200, "a gzip-accepting client is still salvaged");
+  assert.equal(await c.text(), "GZBYTES", "the stored gzip body is served to the client that can decode it");
+});
+
+// Stream hygiene: a cached copy REJECTED by the encoding guard (HIT path or salvage
+// peek) — or dropped by lookup/peek's own expired-L1 fallthrough — must have its live
+// L1 stream CANCELLED, not stranded. lookup/peek's L1 branch re-wraps res.body without
+// buffering (a live ReadableStream, exactly like the real Workers Cache API match), so
+// dropping the reference used to leak one open stream per rejection. SpyStreamCache
+// mirrors that live-stream shape with an observable cancel().
+class SpyStreamCache extends MockCache {
+  constructor() {
+    super();
+    this.spies = []; // one { cancelled } record per match()
+  }
+  async match(req) {
+    const e = this.map.get(req.url);
+    if (!e) return undefined;
+    const spy = { cancelled: false };
+    this.spies.push(spy);
+    const bytes = new Uint8Array(e.body);
+    const stream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+      cancel() {
+        spy.cancelled = true;
+      },
+    });
+    return new Response(stream, { status: e.status, headers: e.headers });
+  }
+}
+
+await test("stream hygiene: encoding-rejected HIT and salvage streams are cancelled, served streams are not", async () => {
+  clock.t = 1_000_000;
+  const l1 = new SpyStreamCache();
+  const cache = new EdgeCache({ cache: l1, kv: new MockKV(), now: () => clock.t });
+  // Prime a FRESH gzip copy (ttl 1m, grace 5m, max_stale 24h under OUTAGE_IR).
+  const ok = originStub(200, { "Content-Type": "text/html", "Content-Encoding": "gzip" }, "GZBYTES");
+  const pctx = mockCtx();
+  await handle(shopReq("/api/users", { headers: { "Accept-Encoding": "gzip" } }), {}, pctx, { ir: OUTAGE_IR, cache, fetchImpl: ok, originBase: "http://o" });
+  await pctx.drain();
+
+  // 1) FRESH HIT-path rejection: an identity-only client cannot decode the stored gzip
+  // copy → the lookup guard demotes it to MISS; the rejected live stream must be
+  // cancelled. The origin answers no-store so the re-fetch does not replace the entry.
+  l1.spies.length = 0;
+  const plain = originStub(200, { "Content-Type": "text/html", "Cache-Control": "no-store" }, "PLAIN");
+  const r1 = await handle(shopReq("/api/users"), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: plain, originBase: "http://o" });
+  assert.equal(await r1.text(), "PLAIN", "cross-encoding fresh copy is a MISS for this client (fresh origin body served)");
+  assert.equal(l1.spies.length, 1, "the HIT path matched exactly one L1 stream");
+  assert.equal(l1.spies[0].cancelled, true, "the encoding-rejected HIT-path stream must be cancelled");
+
+  // 2) Salvage-peek rejection during an outage (past grace, within max_stale): the
+  // identity-only client is refused the gzip salvage → on_error fires; BOTH matched
+  // streams (lookup's expired-fallthrough one and peek's encoding-rejected one — the
+  // guard lives inside EdgeCache.lookup/peek since CAD-32) must be cancelled.
+  clock.t += 10 * 3600 * 1000; // ttl 1m + grace 5m < age < +24h max_stale
+  l1.spies.length = 0;
+  const boom = originStub(503, {}, "boom");
+  const r2 = await handle(shopReq("/api/users"), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: boom, originBase: "http://o" });
+  assert.equal(r2.status, 503, "identity-only client is not salvaged the gzip copy (on_error instead)");
+  assert.equal(await r2.text(), "api maintenance", "on_error synthetic served");
+  assert.equal(l1.spies.length, 2, "lookup + salvage peek each matched one L1 stream");
+  assert.equal(l1.spies[0].cancelled, true, "lookup's expired-fallthrough stream must be cancelled");
+  assert.equal(l1.spies[1].cancelled, true, "the encoding-rejected salvage stream must be cancelled");
+
+  // 3) Control: an ACCEPTED salvage is served, and its stream is consumed — NOT
+  // cancelled (the hygiene never cancels a stream that is being delivered).
+  l1.spies.length = 0;
+  const r3 = await handle(shopReq("/api/users", { headers: { "Accept-Encoding": "gzip" } }), {}, mockCtx(), { ir: OUTAGE_IR, cache, fetchImpl: boom, originBase: "http://o" });
+  assert.equal(r3.status, 200, "a gzip-accepting client is still salvaged");
+  assert.equal(await r3.text(), "GZBYTES", "the salvaged body streams through intact");
+  assert.equal(l1.spies[l1.spies.length - 1].cancelled, false, "a served salvage stream must NOT be cancelled");
+});
+
+await test("stream hygiene: peek/lookup cancel a past-max_stale L1 stream on fallthrough", async () => {
+  clock.t = 1_000_000;
+  const l1 = new SpyStreamCache();
+  const ec = new EdgeCache({ cache: l1, now: () => clock.t });
+  await ec.store("k1", new Response("BODY", { status: 200, headers: { "Content-Type": "text/html" } }), {
+    ttlMs: 1000,
+    graceMs: 1000,
+    maxStaleMs: 1000,
+    tier: "local",
+  });
+  clock.t += 10_000; // past ttl+grace+max_stale (3s ceiling)
+  const p = await ec.peek("k1");
+  assert.equal(p, null, "a past-ceiling copy is not salvageable");
+  assert.equal(l1.spies.length, 1, "peek matched one L1 stream");
+  assert.equal(l1.spies[0].cancelled, true, "peek must cancel the expired L1 stream it matched");
+  const lk = await ec.lookup("k1");
+  assert.equal(lk.state, "miss", "a past-grace copy is a lookup miss");
+  assert.equal(l1.spies[1].cancelled, true, "lookup must cancel the expired L1 stream it matched");
+});
+
+// CAD-32: the Accept-Encoding acceptability guard lives IN the cache read layer
+// (EdgeCache.lookup / EdgeCache.peek), not above the call sites — this bug class
+// shipped twice as forgotten inline copies. Pins the read-layer API directly: an
+// unacceptable stored coding is a lookup MISS (response null, fromL2 false — never
+// populates L1) / a peek null, with the rejected live L1 stream cancelled; an
+// omitted acceptEncoding fails closed to identity-only (RFC 9110 §12.5.3).
+await test("CAD-32: lookup/peek apply the encoding guard in the read layer itself", async () => {
+  clock.t = 1_000_000;
+  const l1 = new SpyStreamCache();
+  const ec = new EdgeCache({ cache: l1, now: () => clock.t });
+  await ec.store("kgz", new Response("GZBYTES", { status: 200, headers: { "Content-Type": "text/html", "Content-Encoding": "gzip" } }), {
+    ttlMs: 60_000,
+    graceMs: 60_000,
+    maxStaleMs: 60_000,
+    tier: "local",
+  });
+
+  // lookup: an accepting client gets the fresh hit; an identity-only client is
+  // downgraded to a MISS by the read layer (no caller-side guard to forget).
+  const hit = await ec.lookup("kgz", { acceptEncoding: "gzip" });
+  assert.equal(hit.state, "fresh", "an accepting client gets the fresh hit");
+  assert.equal(await hit.response.text(), "GZBYTES", "the stored body streams through intact");
+  l1.spies.length = 0;
+  const miss = await ec.lookup("kgz", { acceptEncoding: "identity" });
+  assert.equal(miss.state, "miss", "lookup itself downgrades an unacceptable coding to a miss");
+  assert.equal(miss.response, null, "the downgraded lookup carries no response");
+  assert.equal(miss.fromL2, false, "a guard-downgraded miss must never trigger populateL1");
+  assert.equal(l1.spies[0].cancelled, true, "the rejected live L1 stream is cancelled inside lookup");
+
+  // peek: same guard — null on an unacceptable coding (stream cancelled), the copy
+  // on an acceptable one.
+  l1.spies.length = 0;
+  assert.equal(await ec.peek("kgz", { acceptEncoding: "identity" }), null, "peek refuses an unacceptable coding as a salvage");
+  assert.equal(l1.spies[0].cancelled, true, "the rejected salvage stream is cancelled inside peek");
+  const ok = await ec.peek("kgz", { acceptEncoding: "gzip" });
+  assert.equal(await ok.response.text(), "GZBYTES", "an accepting client is still salvaged the stored copy");
+
+  // Fail closed: a read that omits acceptEncoding expresses no preference — identity
+  // only, so a non-identity stored coding is a miss / no salvage.
+  assert.equal((await ec.lookup("kgz")).state, "miss", "an omitted Accept-Encoding is identity-only (fail closed)");
+  assert.equal(await ec.peek("kgz"), null, "peek fails closed the same way");
+});
+
 await test("security invariant: a Set-Cookie response is NEVER cached", async () => {
   clock.t = 1_000_000;
   const cache = freshCache();
@@ -2229,6 +2398,90 @@ await test("REWRITE (contrast): a real -origin URL still rewrites the host and s
   assert.equal(out.pathname + out.search, "/p?q=1", "path+query preserved");
   // The Host header is set to the CANONICAL original host (key↔forward parity).
   assert.equal(capturedHeaders.get("Host"), "www.example.com", "rewrite mode sets the canonical original Host");
+});
+
+// --- respond/redirect `{ header … }` block ops (CAD-3) -----------------------
+// The short-circuit Responses must carry the operator header ops from the IR
+// (recv.respond[].headers / recv.redirect[].headers), applied AFTER the base
+// headers (synthetic Content-Type, redirect Location + no_store Cache-Control) —
+// mirroring the Go server (handler.go). Location/Content-Length are skipped
+// DEFENSIVELY even from a hand-crafted IR (the compiler also rejects them), so an
+// op can never displace the authority-guarded redirect target.
+await test("CAD-3: short-circuit header ops land on respond + redirect; Location is untouchable", async () => {
+  const ir = {
+    irVersion: IR_VERSION,
+    site: { hosts: ["example.com"] },
+    upstream: { to: "backend" },
+    matchers: {},
+    recv: {
+      respond: [
+        {
+          path: "/maintenance",
+          status: 503,
+          body: "Down",
+          headers: [
+            { op: "set", name: "Retry-After", value: "120" },
+            { op: "set", name: "Content-Type", value: "text/html; charset=utf-8" },
+          ],
+        },
+      ],
+      redirect: [
+        {
+          regex: "^/pers$",
+          status: 302,
+          target: "https://example.com/personalized",
+          noStore: true,
+          headers: [
+            { op: "set", name: "X-Redirect-By", value: "cadish" },
+            { op: "append", name: "Link", value: "</a>; rel=one" },
+            { op: "append", name: "Link", value: "</b>; rel=two" },
+            // HOSTILE (never produced by the compiler — it rejects Location): the
+            // runtime must skip these, keeping the authority-guarded target.
+            { op: "set", name: "Location", value: "https://evil.example/" },
+            { op: "remove", name: "location" },
+          ],
+        },
+      ],
+    },
+    key: { tokens: [{ kind: "host" }, { kind: "path" }] },
+    response: { ttl: [{ selKind: "default", ttl: "60s" }] },
+    deliver: {},
+    edge: { default: "local" },
+  };
+  const deps = { ir, cache: freshCache(), fetchImpl: originStub(200, {}), originBase: "http://o" };
+
+  const syn = await handle(req("/maintenance"), {}, mockCtx(), deps);
+  assert.equal(syn.status, 503);
+  assert.equal(await syn.text(), "Down");
+  assert.equal(syn.headers.get("Retry-After"), "120", "respond set op must land");
+  assert.equal(syn.headers.get("Content-Type"), "text/html; charset=utf-8", "respond op may override the base Content-Type (Go parity)");
+
+  const rdr = await handle(req("/pers"), {}, mockCtx(), deps);
+  assert.equal(rdr.status, 302);
+  assert.equal(rdr.headers.get("Location"), "https://example.com/personalized", "a header op must NEVER displace the redirect Location (open-redirect guard)");
+  assert.equal(rdr.headers.get("Cache-Control"), "no-store, no-cache, must-revalidate, private", "no_store survives alongside the block ops");
+  assert.equal(rdr.headers.get("X-Redirect-By"), "cadish", "redirect set op must land");
+  assert.equal(rdr.headers.get("Link"), "</a>; rel=one, </b>; rel=two", "append ops must accumulate in order");
+});
+
+// A block-less respond keeps the Go server's exact synthetic Content-Type
+// ("text/plain; charset=utf-8" — handler.go), not the Response constructor default.
+await test("CAD-3: block-less respond emits the Go server's synthetic Content-Type", async () => {
+  const ir = {
+    irVersion: IR_VERSION,
+    site: { hosts: ["example.com"] },
+    upstream: { to: "backend" },
+    matchers: {},
+    recv: { respond: [{ path: "/health", status: 200, body: "OK" }] },
+    key: { tokens: [{ kind: "host" }, { kind: "path" }] },
+    response: { ttl: [{ selKind: "default", ttl: "60s" }] },
+    deliver: {},
+    edge: { default: "local" },
+  };
+  const deps = { ir, cache: freshCache(), fetchImpl: originStub(200, {}), originBase: "http://o" };
+  const r = await handle(req("/health"), {}, mockCtx(), deps);
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("Content-Type"), "text/plain; charset=utf-8", "synthetic Content-Type must match the Go server byte-for-byte");
 });
 
 // --- X-Cadish-Edge marker (worker-served vs origin-direct) -------------------

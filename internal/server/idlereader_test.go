@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -117,6 +118,100 @@ func (b *blockingBody) Read(p []byte) (int, error) {
 func (b *blockingBody) Close() error {
 	b.once.Do(func() { close(b.closed) })
 	return nil
+}
+
+// countingBody returns n>0 on every Read (until a cap) so the coarse-restamp path in
+// idleTimeoutReader.Read (the n>0 branch) is exercised deterministically.
+type countingBody struct{ reads int }
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	b.reads++
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = 'x'
+	return 1, nil
+}
+func (b *countingBody) Close() error { return nil }
+
+// TestReadCoarseRestamp pins the finding-3 timestamp coarsening: a progressing Read
+// re-stamps the shared clock ONLY once drift passes idleTimeout/8, not on every chunk.
+// Using an injected clock we assert the stored stamp holds steady below the threshold
+// and advances once crossed.
+func TestReadCoarseRestamp(t *testing.T) {
+	sw := newIdleSweeper(sweepInterval(60 * time.Second))
+	defer sw.Stop()
+
+	var clock atomic.Int64
+	clock.Store(1_000_000_000) // arbitrary base (1s in nanos)
+	sw.now = clock.Load
+
+	const timeout = 800 * time.Millisecond // restampEvery = 100ms
+	r := newIdleTimeoutReader(sw, &countingBody{}, timeout, nil, "k")
+	base := r.lastProgressNanos.Load()
+	if base != clock.Load() {
+		t.Fatalf("initial stamp = %d, want %d", base, clock.Load())
+	}
+
+	buf := make([]byte, 1)
+
+	// A read only 50ms later (< 100ms threshold) must NOT move the stamp.
+	clock.Store(base + int64(50*time.Millisecond))
+	if _, err := r.Read(buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got := r.lastProgressNanos.Load(); got != base {
+		t.Fatalf("stamp moved below threshold: got %d, want unchanged %d", got, base)
+	}
+
+	// Past the 100ms threshold the stamp advances to the current clock.
+	crossed := base + int64(150*time.Millisecond)
+	clock.Store(crossed)
+	if _, err := r.Read(buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if got := r.lastProgressNanos.Load(); got != crossed {
+		t.Fatalf("stamp did not advance past threshold: got %d, want %d", got, crossed)
+	}
+}
+
+// TestSweeperReapsAcrossShards is the sharding correctness pin: many readers stall at
+// once and every one must be reaped, regardless of which shard its pointer hashes to
+// (collectStale sweeps all shards). It also exercises concurrent registration.
+func TestSweeperReapsAcrossShards(t *testing.T) {
+	sw := newIdleSweeper(sweepInterval(60 * time.Second))
+	defer sw.Stop()
+
+	const n = 200
+	done := make(chan bool, n)
+	readers := make([]*idleTimeoutReader, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		body := newBlockingBody()
+		ir := newIdleTimeoutReader(sw, body, 100*time.Millisecond, nil, "k")
+		readers[i] = ir
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = io.ReadAll(ir)
+			done <- ir.stalled()
+		}()
+	}
+
+	for i := 0; i < n; i++ {
+		select {
+		case stalled := <-done:
+			if !stalled {
+				t.Fatal("a reader returned but was not reaped by the watchdog")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d/%d readers reaped — a shard was not swept", i, n)
+		}
+	}
+	wg.Wait()
+	if sw.activeLen() != 0 {
+		t.Fatalf("active set not drained after reaping all: %d", sw.activeLen())
+	}
 }
 
 // TestSweepIntervalForReader pins the helper that floors the scan period at a small

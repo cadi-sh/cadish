@@ -241,3 +241,40 @@ func TestParseSiteTLS_HTTPRedirectExcept(t *testing.T) {
 		t.Errorf("expected empty-args warning; got %v", errs3)
 	}
 }
+
+// dns_provider parses into DNSProvider/DNSProviderToken and composes with acme
+// without setting a mode (CAD-27).
+func TestParseSiteTLS_DNSProvider(t *testing.T) {
+	cfg, errs := parseTLS(t, "example.com, *.example.com {\n tls {\n acme me@x.io\n dns_provider cloudflare tok-abc\n }\n}\n")
+	if cfg.Mode != ModeACME {
+		t.Fatalf("mode = %v, want acme (dns_provider must not change the mode)", cfg.Mode)
+	}
+	if cfg.DNSProvider != "cloudflare" {
+		t.Errorf("DNSProvider = %q, want cloudflare", cfg.DNSProvider)
+	}
+	if cfg.DNSProviderToken != "tok-abc" {
+		t.Errorf("DNSProviderToken = %q, want tok-abc", cfg.DNSProviderToken)
+	}
+	if hasWarn(errs, "unknown tls option") {
+		t.Errorf("dns_provider wrongly flagged unknown: %v", errs)
+	}
+	if hasWarn(errs, "no effect without `acme`") {
+		t.Errorf("dns_provider with acme should not warn: %v", errs)
+	}
+}
+
+// dns_provider without acme is a soft warning (DNS-01 only applies to ACME).
+func TestParseSiteTLS_DNSProviderWithoutACMEWarns(t *testing.T) {
+	_, errs := parseTLS(t, "example.com {\n tls {\n cert /c.pem\n key /k.pem\n dns_provider cloudflare tok\n }\n}\n")
+	if !hasWarn(errs, "no effect without `acme`") {
+		t.Errorf("expected dns_provider-without-acme warning; got %v", errs)
+	}
+}
+
+// dns_provider with no provider name is a soft warning.
+func TestParseSiteTLS_DNSProviderNoName(t *testing.T) {
+	_, errs := parseTLS(t, "example.com {\n tls {\n acme me@x.io\n dns_provider\n }\n}\n")
+	if !hasWarn(errs, "needs a provider name") {
+		t.Errorf("expected dns_provider empty-args warning; got %v", errs)
+	}
+}

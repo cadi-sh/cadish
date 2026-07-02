@@ -9,8 +9,9 @@
 //     images). Bounded by a total byte budget plus a per-object buffer cap and a
 //     process-wide in-flight buffering budget (the "B2" OOM guard, below).
 //   - Disk tier (disk.go): NVMe-backed, for large media (.mp4, .ts segments).
-//     Blob content lives under <dir>/blobs/<sha256(key)>; the index (metadata +
-//     LRU order) is persisted to <dir>/index.json so the cache survives a restart.
+//     Blob content lives under <dir>/blobs/<aa>/<bb>/<sha256(key)>; the index
+//     (metadata + LRU order) is persisted to per-shard files (<dir>/index-<n>.json)
+//     so the cache survives a restart.
 //
 // Store (router.go) is the facade the server consumes. It owns both tiers and a
 // RouterConfig, and on each write picks a tier via pickTier(key, size):
@@ -52,14 +53,18 @@
 //
 // # Persistence and restart
 //
-// Disk index persistence is decoupled from the commit hot path: commits and
-// evictions set a per-shard dirty flag and a single background goroutine flushes
-// the merged index.json at most once per persistInterval (5s), debounced, plus a
-// final synchronous flush on Close. On load() every persisted entry is re-homed
-// to its shard by hash and re-validated against its blob's on-disk size; a missing
-// or size-mismatched blob is dropped. A crash between flushes costs at most a
-// re-fetch, never a stale or corrupt hit. PersistErrors counts failed background
-// flushes for observability.
+// Disk index persistence is decoupled from the commit hot path AND partitioned per
+// shard: commits and evictions set a per-shard dirty flag and a single background
+// goroutine flushes at most once per persistInterval (5s), debounced, rewriting only
+// the DIRTY shards' index files (<dir>/index-<n>.json) — clean shards are never
+// walked or rewritten — plus a final synchronous flush of all shards on Close. Each
+// index file carries a CRC over its body, so a torn (power-loss) write drops only
+// that shard's entries instead of the whole index. On load() every per-shard file is
+// read/validated in parallel and its entries re-homed to the current shard by hash
+// (so a shard-count change still loads) and re-validated against the blob's on-disk
+// size; a missing or size-mismatched blob is dropped. A legacy single index.json is
+// migrated to per-shard files on first boot. A crash between flushes costs at most a
+// re-fetch, never a stale or corrupt hit. PersistErrors counts failed flushes.
 //
 // # Not in this package
 //
@@ -74,6 +79,8 @@ package cache
 import (
 	"errors"
 	"io"
+	"os"
+	"sync"
 )
 
 // ErrNotFound is returned by Get when the key is absent from the tier.
@@ -85,14 +92,66 @@ type Reader struct {
 	io.ReadCloser
 }
 
+// readerPool recycles the *Reader wrappers a tier hands out per HIT. Returning a
+// pointer through the Tier.Get interface would otherwise heap-escape one wrapper
+// per lookup; instead newReader borrows from the pool and (*Reader).Close returns
+// it — so a steady stream of warm HITs allocates no wrapper at all. The pooled
+// content reader inside (RAM's bytesReadCloser / disk's *os.File) is orthogonal —
+// it is closed and, for RAM, separately recycled by its own pool.
+var readerPool = sync.Pool{New: func() any { return new(Reader) }}
+
+// newReader borrows a pooled *Reader wrapping rc with meta. The caller MUST Close
+// it exactly once (which recycles the wrapper), per the Tier.Get contract.
+func newReader(meta ObjectMeta, rc io.ReadCloser) *Reader {
+	r := readerPool.Get().(*Reader)
+	r.Meta = meta
+	r.ReadCloser = rc
+	return r
+}
+
+// Close closes the underlying content reader and returns the wrapper to the pool.
+// It overrides the ReadCloser's promoted Close so the wrapper is recycled. Per the
+// io.ReadCloser contract it must be called exactly once; a second call is a no-op
+// (it never double-returns a wrapper to the pool, which would be a use-after-free).
+func (r *Reader) Close() error {
+	rc := r.ReadCloser
+	if rc == nil {
+		return nil
+	}
+	r.ReadCloser = nil
+	err := rc.Close()
+	readerPool.Put(r)
+	return err
+}
+
 // WriteTo lets io.Copy hand the whole object off to the destination in one shot
-// when the underlying content reader supports it (the RAM tier's *bytes.Reader,
-// the disk tier's *os.File both do), avoiding io.Copy's per-call 32 KiB scratch-
-// buffer allocation on the HIT serve path. Embedding the io.ReadCloser *interface*
-// only promotes Read/Close — WriterTo is not in that method set, so without this
-// delegator io.Copy(dst, reader) falls back to the buffered loop (allocating a
-// 32 KiB buffer every HIT) even for a *bytes.Reader source.
+// when the underlying content reader supports it, avoiding io.Copy's per-call
+// 32 KiB scratch-buffer allocation on the HIT serve path. Embedding the
+// io.ReadCloser *interface* only promotes Read/Close — WriterTo is not in that
+// method set, so without this delegator io.Copy(dst, reader) falls back to the
+// buffered loop (allocating a 32 KiB buffer every HIT) even for a fast source.
+//
+// DISK TIER — sendfile: the content reader is a real *os.File. *os.File.WriteTo(w)
+// can only splice (sendfile/copy_file_range) into ANOTHER *os.File; into a socket
+// it degrades to a userspace read→write loop (file→user→socket double copy). So
+// instead of delegating to os.File.WriteTo, we hand the file descriptor to a
+// destination that implements io.ReaderFrom (net/http's *response does) via
+// w.ReadFrom(file): that resolves to (*net.TCPConn).ReadFrom → sendfile(2), a
+// kernel file→socket splice with no userspace buffering. The *os.File must reach
+// the destination UN-WRAPPED for net/http to recognize it and engage sendfile; we
+// pass the concrete *os.File, so it does. When the destination is NOT a ReaderFrom
+// (a test double, a wrapper that can't splice) we fall through to os.File.WriteTo's
+// buffered loop below — correct, just not zero-copy.
+//
+// RAM TIER: the content reader is a *bytes.Reader whose WriteTo writes the whole
+// slice to w in a single Write (no buffer, no per-byte codec) — already optimal,
+// and it can't be a file, so it keeps the WriterTo hand-off.
 func (r *Reader) WriteTo(w io.Writer) (int64, error) {
+	if f, ok := r.ReadCloser.(*os.File); ok {
+		if rf, ok := w.(io.ReaderFrom); ok {
+			return rf.ReadFrom(f)
+		}
+	}
 	if wt, ok := r.ReadCloser.(io.WriterTo); ok {
 		return wt.WriteTo(w)
 	}

@@ -146,6 +146,60 @@ func TestParseHealthExpectBad(t *testing.T) {
 	}
 }
 
+// TestParseHealthHost parses the CAD-44 `host` token: it lands in the spec, and it
+// stops the variadic `expect` list (so `expect 200 host …` is not swallowed).
+func TestParseHealthHost(t *testing.T) {
+	src := "upstream web {\n  to https://203.0.113.11:443\n  health GET / expect 200 host mileroticos.com interval 5s window 3 threshold 2\n}"
+	cfg, err := ParseUpstream(parseDirective(t, src))
+	if err != nil {
+		t.Fatalf("ParseUpstream: %v", err)
+	}
+	if cfg.Health == nil {
+		t.Fatal("health nil")
+	}
+	if cfg.Health.Host != "mileroticos.com" {
+		t.Errorf("health host = %q, want mileroticos.com", cfg.Health.Host)
+	}
+	if cfg.Health.ExpectCode != 200 {
+		t.Errorf("ExpectCode = %d, want 200 (the `host` token must stop the variadic expect list)", cfg.Health.ExpectCode)
+	}
+	// `host` before `expect` must also parse (token order is free after METHOD PATH).
+	src2 := "upstream web {\n  to https://203.0.113.11:443\n  health GET / host mileroticos.com expect 200 2xx\n}"
+	cfg2, err := ParseUpstream(parseDirective(t, src2))
+	if err != nil {
+		t.Fatalf("ParseUpstream (host first): %v", err)
+	}
+	if cfg2.Health.Host != "mileroticos.com" || !intsEqual(cfg2.Health.ExpectClasses, []int{2}) {
+		t.Errorf("host-first health = %+v", cfg2.Health)
+	}
+}
+
+// TestParseHealthHostBad rejects a malformed `host` token: a missing value (which
+// would otherwise swallow the next keyword), an empty value, and a matcher ref.
+func TestParseHealthHostBad(t *testing.T) {
+	bad := []string{
+		"health GET / expect 200 host interval 5s", // `host`'s value would be the `interval` keyword
+		"health GET / host expect 200",             // `host`'s value would be `expect`
+		"health GET / expect 200 host @ref",        // matcher ref, not a hostname
+	}
+	for _, h := range bad {
+		src := "upstream web {\n  to https://203.0.113.11:443\n  " + h + "\n}"
+		if _, err := ParseUpstream(parseDirective(t, src)); err == nil {
+			t.Errorf("%q: want error, got nil", h)
+		}
+	}
+}
+
+// TestHealthKeywordHostParity guards the check↔run seam: the `cadish check` linter
+// calls lb.HealthKeyword to find where a variadic `expect` list ends. `host` MUST be
+// a health keyword there, or check would treat `host <name>` as an expect token and
+// wrongly flag it — a check↔run drift. (Run-side is covered by TestParseHealthHost.)
+func TestHealthKeywordHostParity(t *testing.T) {
+	if !HealthKeyword("host") {
+		t.Fatal("HealthKeyword(\"host\") must be true so check's expect-span stops at `host`")
+	}
+}
+
 func intsEqual(a, b []int) bool {
 	if len(a) != len(b) {
 		return false

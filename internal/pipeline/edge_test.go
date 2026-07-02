@@ -24,9 +24,9 @@ func TestEdgeBlockParsesDeployAndTiers(t *testing.T) {
     cache_ttl default ttl 1m
 }`)
 
-	d := p.EdgeDeployConfig()
+	d := p.ViewDeployConfig()
 	if !d.Configured {
-		t.Fatal("EdgeDeployConfig.Configured = false, want true")
+		t.Fatal("ViewDeployConfig.Configured = false, want true")
 	}
 	if d.Account != "acc-123" || d.Zone != "example.com" || d.Worker != "cadish-edge-example" {
 		t.Errorf("deploy identity = %+v", d)
@@ -37,13 +37,13 @@ func TestEdgeBlockParsesDeployAndTiers(t *testing.T) {
 	if d.KVNamespace != "EDGE_CACHE" {
 		t.Errorf("kv = %q", d.KVNamespace)
 	}
-	if !p.EdgeUsesKV() {
-		t.Error("EdgeUsesKV = false, want true (explicit kv + distribute)")
+	if !p.ViewUsesKV() {
+		t.Error("ViewUsesKV = false, want true (explicit kv + distribute)")
 	}
-	if p.EdgeDefaultTier() != "local" {
-		t.Errorf("default tier = %q, want local", p.EdgeDefaultTier())
+	if p.ViewDefaultTier() != "local" {
+		t.Errorf("default tier = %q, want local", p.ViewDefaultTier())
 	}
-	pols := p.EdgeTierPolicies()
+	pols := p.ViewTierPolicies()
 	if len(pols) != 2 {
 		t.Fatalf("want 2 tier policies, got %d", len(pols))
 	}
@@ -67,14 +67,14 @@ func TestEdgeBlockKVGuardrails(t *testing.T) {
     }
     cache_ttl default ttl 1m
 }`)
-	d, ok := p.EdgeKVTTL()
+	d, ok := p.ViewKVTTL()
 	if !ok {
-		t.Fatal("EdgeKVTTL ok = false, want true")
+		t.Fatal("ViewKVTTL ok = false, want true")
 	}
 	if d != 5*time.Minute {
 		t.Errorf("kv_ttl = %v, want 5m", d)
 	}
-	if got := p.EdgeKVMaxBytes(); got != 256*1024 {
+	if got := p.ViewKVMaxBytes(); got != 256*1024 {
 		t.Errorf("kv_max_bytes = %d, want %d", got, 256*1024)
 	}
 }
@@ -88,10 +88,10 @@ func TestEdgeBlockKVGuardrailDefaults(t *testing.T) {
     }
     cache_ttl default ttl 1m
 }`)
-	if _, ok := p.EdgeKVTTL(); ok {
+	if _, ok := p.ViewKVTTL(); ok {
 		t.Error("kv_ttl should be unset when not declared")
 	}
-	if got := p.EdgeKVMaxBytes(); got != defaultKVMaxBytes {
+	if got := p.ViewKVMaxBytes(); got != defaultKVMaxBytes {
 		t.Errorf("default kv_max_bytes = %d, want %d (1 MiB)", got, defaultKVMaxBytes)
 	}
 }
@@ -100,10 +100,10 @@ func TestEdgeBlockKVNoEdgeBlock(t *testing.T) {
 	p := compileSite(t, `example.com {
     cache_ttl default ttl 1m
 }`)
-	if _, ok := p.EdgeKVTTL(); ok {
+	if _, ok := p.ViewKVTTL(); ok {
 		t.Error("kv_ttl should be unset with no edge block")
 	}
-	if got := p.EdgeKVMaxBytes(); got != defaultKVMaxBytes {
+	if got := p.ViewKVMaxBytes(); got != defaultKVMaxBytes {
 		t.Errorf("kv_max_bytes with no edge block = %d, want default %d", got, defaultKVMaxBytes)
 	}
 }
@@ -134,16 +134,16 @@ func TestEdgeBlockDefaults(t *testing.T) {
 	p := compileSite(t, `example.com {
     cache_ttl default ttl 1m
 }`)
-	if p.EdgeDeployConfig().Configured {
+	if p.ViewDeployConfig().Configured {
 		t.Error("no edge block: Configured should be false")
 	}
-	if p.EdgeDefaultTier() != "local" {
-		t.Errorf("default tier without edge block = %q, want local", p.EdgeDefaultTier())
+	if p.ViewDefaultTier() != "local" {
+		t.Errorf("default tier without edge block = %q, want local", p.ViewDefaultTier())
 	}
-	if p.EdgeUsesKV() {
-		t.Error("EdgeUsesKV should be false without an edge block")
+	if p.ViewUsesKV() {
+		t.Error("ViewUsesKV should be false without an edge block")
 	}
-	if len(p.EdgeTierPolicies()) != 0 {
+	if len(p.ViewTierPolicies()) != 0 {
 		t.Error("no edge block: expected no tier policies")
 	}
 }
@@ -157,13 +157,13 @@ func TestEdgeBlockUsesKVImpliedByDistribute(t *testing.T) {
     }
     cache_ttl default ttl 1m
 }`)
-	if !p.EdgeUsesKV() {
-		t.Error("a distribute policy must imply EdgeUsesKV even without an explicit kv name")
+	if !p.ViewUsesKV() {
+		t.Error("a distribute policy must imply ViewUsesKV even without an explicit kv name")
 	}
 }
 
 // TestEdgeBypassPatternsParse: `bypass /a* /b` is accepted, multiple lines accumulate,
-// and the patterns are surfaced via EdgeBypassPatterns in declaration order.
+// and the patterns are surfaced via ViewBypassPatterns in declaration order.
 func TestEdgeBypassPatternsParse(t *testing.T) {
 	p := compileSite(t, `example.com {
     edge {
@@ -174,21 +174,21 @@ func TestEdgeBypassPatternsParse(t *testing.T) {
     }
     cache_ttl default ttl 1m
 }`)
-	got := p.EdgeBypassPatterns()
+	got := p.ViewBypassPatterns()
 	want := []string{"/transmit*", "/v2/*", "/atvpanel"}
 	if len(got) != len(want) {
-		t.Fatalf("EdgeBypassPatterns = %v, want %v", got, want)
+		t.Fatalf("ViewBypassPatterns = %v, want %v", got, want)
 	}
 	for i := range want {
 		if got[i] != want[i] {
-			t.Fatalf("EdgeBypassPatterns[%d] = %q, want %q", i, got[i], want[i])
+			t.Fatalf("ViewBypassPatterns[%d] = %q, want %q", i, got[i], want[i])
 		}
 	}
 	// No bypass declared => nil.
 	np := compileSite(t, `example.com {
     edge { worker w }
     cache_ttl default ttl 1m
-}`).EdgeBypassPatterns()
+}`).ViewBypassPatterns()
 	if len(np) != 0 {
 		t.Fatalf("no bypass: want empty, got %v", np)
 	}

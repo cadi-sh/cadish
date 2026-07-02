@@ -19,8 +19,10 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
+	"github.com/cadi-sh/cadish/internal/check"
 	"github.com/cadi-sh/cadish/internal/config"
 	"github.com/cadi-sh/cadish/internal/lb"
 	"github.com/cadi-sh/cadish/internal/metrics"
@@ -85,8 +87,28 @@ type Server struct {
 	pools   []*lb.Upstream
 	cfgPath string
 
+	// cfgCheck memoizes the /api/config report so a GET does not re-read + re-parse
+	// (twice — check.Check parses for the lint pass AND again for structural
+	// validation) the Cadishfile on every request. It is invalidated by the file's
+	// (mtime, size): every request re-stats the path (cheap) and only re-runs
+	// check.Check when that identity changed. See cachedCheck.
+	cfgCheckMu   sync.Mutex
+	cfgCheckKey  cfgStatKey
+	cfgCheckRep  *check.Report
+	cfgCheckErr  error
+	cfgCheckHave bool
+
 	httpSrv *http.Server
 	ln      net.Listener
+}
+
+// cfgStatKey identifies a Cadishfile version cheaply, without reading it: a change
+// to either the modification time or the size invalidates the cached check report.
+// (A re-stat is one syscall per request; a full re-read+double-parse is what the
+// cache avoids.)
+type cfgStatKey struct {
+	mtimeNano int64
+	size      int64
 }
 
 // New builds the admin server.

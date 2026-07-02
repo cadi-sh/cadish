@@ -5,7 +5,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/list?page=2",
+      "cacheKey": "1\u001fexample.com\u001f/list?page=2",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -24,7 +24,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": true,
-      "cacheKeyValue": "example.com\u001f/list?page=2",
+      "cacheKeyValue": "1\u001fexample.com\u001f/list?page=2",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -36,7 +36,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "a.example.com\u001f/list",
+      "cacheKey": "0\u001fa.example.com\u001f/list",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -55,7 +55,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": true,
-      "cacheKeyValue": "a.example.com\u001f/list",
+      "cacheKeyValue": "0\u001fa.example.com\u001f/list",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -67,7 +67,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "deep.a.example.com\u001f/list",
+      "cacheKey": "0\u001fdeep.a.example.com\u001f/list",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -86,7 +86,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": true,
-      "cacheKeyValue": "deep.a.example.com\u001f/list",
+      "cacheKeyValue": "0\u001fdeep.a.example.com\u001f/list",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""

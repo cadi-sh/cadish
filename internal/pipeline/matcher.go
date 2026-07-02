@@ -53,8 +53,11 @@ const (
 // the DELIVER directives (header, strip_cookies, cors), but NOT request-phase
 // directives (pass, purge, route, cache_key, a pre-cache_key header) — the response
 // isn't known in RECV/KEY. The request-matching kinds work in every phase.
+//
+// Derived from the matcherSpecs table (registry.go) — the Response flag is the single
+// source, so adding a response-phase matcher is one table edit, not a second switch.
 func isResponsePhaseKind(k matcherKind) bool {
-	return k == kindContentType || k == kindSetCookie || k == kindRespHeader
+	return responsePhaseKindSet[k]
 }
 
 // matcher is a compiled named predicate over a request. Exactly one of the
@@ -134,52 +137,14 @@ type matcher struct {
 }
 
 // matcherType maps a matcher type keyword to its kind. ok is false for unknown
-// types.
+// types. It dispatches through the authoritative matcherSpecs table (registry.go) —
+// the map is built once from the Inline entries, so a matcher's keyword→kind mapping
+// is written in exactly one place. `classify`/`all` are definition-only forms (not
+// Inline) and are correctly reported unknown here (they compile via the deferred
+// resolver passes in Compile, not compileMatcher).
 func matcherType(t string) (matcherKind, bool) {
-	switch t {
-	case "path":
-		return kindPath, true
-	case "path_regex":
-		return kindPathRegex, true
-	case "host":
-		return kindHost, true
-	case "host_regex":
-		return kindHostRegex, true
-	case "header":
-		return kindHeader, true
-	case "header_present":
-		return kindHeaderPresent, true
-	case "header_regex":
-		return kindHeaderRegex, true
-	case "method":
-		return kindMethod, true
-	case "upstream":
-		return kindUpstream, true
-	case "content_type":
-		return kindContentType, true
-	case "resp_header":
-		return kindRespHeader, true
-	case "cookie":
-		return kindCookie, true
-	case "cookie_json":
-		return kindCookieJSON, true
-	case "header_json":
-		return kindHeaderJSON, true
-	case "set_cookie":
-		return kindSetCookie, true
-	case "geo":
-		return kindGeo, true
-	case "query_present":
-		return kindQueryPresent, true
-	case "query":
-		return kindQuery, true
-	case "ip":
-		return kindIP, true
-	case "upstream_healthy":
-		return kindUpstreamHealthy, true
-	default:
-		return 0, false
-	}
+	k, ok := matcherKindByKeyword[t]
+	return k, ok
 }
 
 // isMatcherType reports whether t is a known matcher type keyword (used to detect

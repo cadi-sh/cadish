@@ -95,6 +95,7 @@ func TestClusterMembershipKeysStillClean(t *testing.T) {
 	cluster {
 		self     http://10.0.0.1:6081
 		peers    http://10.0.0.1:6081 http://10.0.0.2:6081
+		listen   10.0.0.1:6081
 		region   gra
 		mode     owner
 		fallback degraded

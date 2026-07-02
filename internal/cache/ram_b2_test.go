@@ -153,6 +153,103 @@ func TestRAMWriter_ReservationReleasedOnAbort(t *testing.T) {
 	}
 }
 
+// TestRAMWriter_LargeObjectAccountsPinnedBacking verifies M2: the >64KiB commit path
+// charges the PINNED backing (cap of the stored slice) plus per-entry overhead, never
+// merely len(data). A bytes.Buffer grown by many small writes doubles its backing, so
+// cap > len; charging len would under-count that slack. Whether the writer copied the
+// body to an exact-size slice or aliased the buffer, the entry's charge must equal
+// cap(stored) + overhead, and the body must round-trip intact.
+func TestRAMWriter_LargeObjectAccountsPinnedBacking(t *testing.T) {
+	r := NewRAMTier(64<<20, 0, 0)
+	const n = 80 << 10 // 80 KiB, over the 64KiB large-object boundary
+	w, err := r.Writer(ObjectMeta{Key: "big.m3u8", ContentType: "application/vnd.apple.mpegurl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("z"), 512) // small writes force the buffer to grow by doubling
+	for written := 0; written < n; written += len(chunk) {
+		if _, err := w.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	e, ok := r.shard("big.m3u8").items["big.m3u8"]
+	if !ok {
+		t.Fatal("large object should be cached")
+	}
+	if len(e.data) != n {
+		t.Fatalf("stored body len = %d, want %d", len(e.data), n)
+	}
+	wantCharge := int64(cap(e.data)) + entryOverhead("big.m3u8", e.meta)
+	if e.charge != wantCharge {
+		t.Fatalf("entry charge = %d, want %d (cap %d + overhead) — must not under-count the doubled backing",
+			e.charge, wantCharge, cap(e.data))
+	}
+	if got := r.Bytes(); got != e.charge {
+		t.Fatalf("tier Bytes = %d, want %d (single entry's charge)", got, e.charge)
+	}
+	if body, _, ok := getTier(t, r, "big.m3u8"); !ok || len(body) != n {
+		t.Fatalf("body round-trip failed: len=%d ok=%v", len(body), ok)
+	}
+}
+
+// TestRAMTier_CurBytesExactUnderChurn verifies M1's accounting invariant: the per-entry
+// charge (body backing + overhead) is added at commit and subtracted SYMMETRICALLY at
+// replace/evict/delete, so once every committed object is removed the tier's byte count
+// returns to EXACTLY zero — with no drift from overhead being charged but not released.
+// It hammers concurrent commits, same-key replaces (varying body + meta so the charge
+// varies) and deletes over a fixed key space in a generous (eviction-free) tier, then
+// deletes every key and asserts every shard's curBytes AND its atomic mirror drained to
+// zero. Run under -race it also guards the counter mutations against the write lock.
+func TestRAMTier_CurBytesExactUnderChurn(t *testing.T) {
+	r := NewRAMTier(64<<20, 0, 0) // generous: nothing evicts implicitly; we drain explicitly
+	const keys = 512
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 400; i++ {
+				k := "k-" + strconv.Itoa((g*7+i)%keys)
+				if i%3 == 2 {
+					r.Delete(k)
+					continue
+				}
+				w, err := r.Writer(ObjectMeta{Key: k, ContentType: "text/plain", ETag: strconv.Itoa(i)})
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(w, bytes.NewReader(bytes.Repeat([]byte("x"), (i%97)+1)))
+				_ = w.Commit()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Drain every possible key; the tier must then be empty with BOTH byte counters at 0.
+	for i := 0; i < keys; i++ {
+		r.Delete("k-" + strconv.Itoa(i))
+	}
+	if n := r.Len(); n != 0 {
+		t.Fatalf("Len = %d, want 0 after draining every key", n)
+	}
+	if b := r.Bytes(); b != 0 {
+		t.Fatalf("atomic Bytes = %d, want 0 after draining (accounting drift)", b)
+	}
+	for i, s := range r.shards {
+		s.mu.Lock()
+		cb, ab := s.curBytes, atomic.LoadInt64(&s.atomicBytes)
+		s.mu.Unlock()
+		if cb != 0 || ab != 0 {
+			t.Fatalf("shard %d: curBytes=%d atomicBytes=%d, want 0/0 (accounting drift)", i, cb, ab)
+		}
+	}
+}
+
 // TestRAMWriter_ConcurrentStress hammers many concurrent bounded writers (mixed sizes,
 // commits + aborts) against a tight global budget. It must be race-free (run -race),
 // never exceed the budget, and end with the in-flight reservation fully drained.

@@ -54,6 +54,85 @@ cluster {
 	}
 }
 
+// TestParse_PeerStoreDefault pins the default: no `peer_store` line ⇒ PeerStoreLocal
+// (the historical tee-into-local-cache behavior). Changing the default is a topology
+// decision the operator makes consciously (CAD-52).
+func TestParse_PeerStoreDefault(t *testing.T) {
+	d := parseBlock(t, `
+cluster {
+    self    http://10.0.0.1:6081
+    peers   http://10.0.0.1:6081 http://10.0.0.2:6081
+    region  gra
+}`)
+	cfg, err := Parse(d)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.PeerStore != PeerStoreLocal {
+		t.Errorf("default peer_store = %v, want local", cfg.PeerStore)
+	}
+	if cfg.PeerStore.String() != "local" {
+		t.Errorf("String() = %q, want local", cfg.PeerStore.String())
+	}
+}
+
+// TestParse_PeerStore covers both keywords of the `peer_store` knob (CAD-52).
+func TestParse_PeerStore(t *testing.T) {
+	for _, tc := range []struct {
+		kw   string
+		want PeerStore
+	}{
+		{"local", PeerStoreLocal},
+		{"none", PeerStoreNone},
+	} {
+		d := parseBlock(t, `
+cluster {
+    self       http://10.0.0.1:6081
+    peers      http://10.0.0.1:6081 http://10.0.0.2:6081
+    region     gra
+    peer_store `+tc.kw+`
+}`)
+		cfg, err := Parse(d)
+		if err != nil {
+			t.Fatalf("Parse peer_store %s: %v", tc.kw, err)
+		}
+		if cfg.PeerStore != tc.want {
+			t.Errorf("peer_store %s = %v, want %v", tc.kw, cfg.PeerStore, tc.want)
+		}
+		if cfg.PeerStore.String() != tc.kw {
+			t.Errorf("String() = %q, want %q", cfg.PeerStore.String(), tc.kw)
+		}
+	}
+}
+
+// TestParse_PeerStoreErrors covers the rejected forms: an unknown keyword and a
+// missing argument each yield a positioned parse error.
+func TestParse_PeerStoreErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, wantSub string
+	}{
+		{"unknown", "peer_store sometimes", "unknown cluster peer_store"},
+		{"missing", "peer_store", "peer_store needs exactly one keyword"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := parseBlock(t, `
+cluster {
+    self    http://10.0.0.1:6081
+    peers   http://10.0.0.1:6081 http://10.0.0.2:6081
+    region  gra
+    `+tc.line+`
+}`)
+			_, err := Parse(d)
+			if err == nil {
+				t.Fatalf("Parse(%q): want error, got nil", tc.line)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantSub)
+			}
+		})
+	}
+}
+
 func TestParse_OwnerModeStrict(t *testing.T) {
 	d := parseBlock(t, `
 cluster {
@@ -134,6 +213,46 @@ func TestParse_Errors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A dynamic (dns:// / k8s://) `self` cannot be self-identified in owner mode (the
+// ring resolves to concrete IPs while `self` stays the unresolved host), so it is
+// rejected at parse time; a static http(s):// self is accepted.
+func TestParse_SelfMustBeStatic(t *testing.T) {
+	bad := map[string]string{
+		"dns self": `cluster {
+    self    dns://cadish-peers:6081
+    peers   dns://cadish-peers:6081
+    region  gra
+}`,
+		"k8s self": `cluster {
+    self    k8s://cadish.default:6081
+    peers   k8s://cadish.default:6081
+    region  gra
+}`,
+	}
+	for name, src := range bad {
+		t.Run(name, func(t *testing.T) {
+			d := parseBlock(t, src)
+			_, err := Parse(d)
+			if err == nil {
+				t.Fatalf("expected error for a non-static self (%s)", name)
+			}
+			if !strings.Contains(err.Error(), "static http(s):// URL") {
+				t.Errorf("error should explain static-self requirement, got: %v", err)
+			}
+		})
+	}
+	t.Run("static self ok", func(t *testing.T) {
+		d := parseBlock(t, `cluster {
+    self    http://10.0.0.1:6081
+    peers   http://10.0.0.1:6081 dns://cadish-peers:6081
+    region  gra
+}`)
+		if _, err := Parse(d); err != nil {
+			t.Fatalf("static self with a dynamic peer should parse: %v", err)
+		}
+	})
 }
 
 // A `cluster NAME { to … }` LB-pool block (the pre-existing upstream-pool form)

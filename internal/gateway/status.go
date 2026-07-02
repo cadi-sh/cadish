@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
+	"k8s.io/client-go/util/retry"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -85,26 +86,36 @@ func (c *Controller) writeStatus(ctx context.Context, in Inputs, res Result) {
 	c.writeRouteStatus(ctx, in, res)
 }
 
-// writeClassStatus sets Accepted=True on every GatewayClass this controller owns.
+// writeClassStatus sets Accepted=True on every GatewayClass this controller owns. Each
+// update is wrapped in RetryOnConflict re-fetching the LIVE object (the lister copy is
+// stale-prone): a resourceVersion conflict re-reads and retries rather than being logged and
+// dropped until the next spec change (with informer resync at 0 nothing else re-triggers it).
 func (c *Controller) writeClassStatus(ctx context.Context, in Inputs) {
-	gen := func(o metav1.Object) int64 { return o.GetGeneration() }
 	for _, gc := range in.Classes {
 		if !OwnsClass(gc) {
 			continue // not ours; another controller writes its status
 		}
-		cur := gc.DeepCopy()
-		cond := metav1.Condition{
-			Type:               string(gatewayv1.GatewayClassConditionStatusAccepted),
-			Status:             metav1.ConditionTrue,
-			Reason:             string(gatewayv1.GatewayClassReasonAccepted),
-			Message:            "GatewayClass accepted by cadish",
-			ObservedGeneration: gen(cur),
-		}
-		if !apimeta.SetStatusCondition(&cur.Status.Conditions, cond) {
-			continue // already up to date
-		}
-		if _, err := c.gwcs.GatewayV1().GatewayClasses().UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
-			c.log.Warn("gateway: update GatewayClass status", "class", gc.Name, "err", err)
+		name := gc.Name
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			live, gerr := c.gwcs.GatewayV1().GatewayClasses().Get(ctx, name, metav1.GetOptions{})
+			if gerr != nil {
+				return gerr
+			}
+			cond := metav1.Condition{
+				Type:               string(gatewayv1.GatewayClassConditionStatusAccepted),
+				Status:             metav1.ConditionTrue,
+				Reason:             string(gatewayv1.GatewayClassReasonAccepted),
+				Message:            "GatewayClass accepted by cadish",
+				ObservedGeneration: live.Generation,
+			}
+			if !apimeta.SetStatusCondition(&live.Status.Conditions, cond) {
+				return nil // already up to date
+			}
+			_, uerr := c.gwcs.GatewayV1().GatewayClasses().UpdateStatus(ctx, live, metav1.UpdateOptions{})
+			return uerr
+		})
+		if err != nil {
+			c.log.Warn("gateway: update GatewayClass status", "class", name, "err", err)
 		}
 	}
 }
@@ -124,8 +135,7 @@ func (c *Controller) writeGatewayStatus(ctx context.Context, in Inputs, res Resu
 			continue
 		}
 		gwKey := gw.Namespace + "/" + gw.Name
-		cur := gw.DeepCopy()
-		gen := cur.Generation
+		gen := gw.Generation
 		programmed := res.ProgrammedGateways[gwKey]
 
 		accStatus := metav1.ConditionTrue
@@ -141,14 +151,6 @@ func (c *Controller) writeGatewayStatus(ctx context.Context, in Inputs, res Resu
 			progReason = string(gatewayv1.GatewayReasonListenersNotValid)
 			progMsg = "Gateway has no programmable listener (check per-listener conditions)"
 		}
-		changed := apimeta.SetStatusCondition(&cur.Status.Conditions, metav1.Condition{
-			Type: string(gatewayv1.GatewayConditionAccepted), Status: accStatus,
-			Reason: accReason, Message: accMsg, ObservedGeneration: gen,
-		})
-		changed = apimeta.SetStatusCondition(&cur.Status.Conditions, metav1.Condition{
-			Type: string(gatewayv1.GatewayConditionProgrammed), Status: progStatus,
-			Reason: progReason, Message: progMsg, ObservedGeneration: gen,
-		}) || changed
 
 		// Per-listener status: an HTTP listener is Accepted+Programmed+ResolvedRefs; an
 		// HTTPS listener whose certificateRefs resolved (a usable cert covering its
@@ -203,15 +205,37 @@ func (c *Controller) writeGatewayStatus(ctx context.Context, in Inputs, res Resu
 			}
 			lstatuses = append(lstatuses, ls)
 		}
-		if !listenerStatusEqual(cur.Status.Listeners, lstatuses) {
-			cur.Status.Listeners = lstatuses
-			changed = true
-		}
 
-		if !changed {
-			continue
-		}
-		if _, err := c.gwcs.GatewayV1().Gateways(gw.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		// Apply the desired conditions/listeners onto the LIVE object under RetryOnConflict:
+		// a stale-lister resourceVersion conflict re-reads and retries instead of being
+		// dropped until the next spec change. ObservedGeneration stays the SNAPSHOT generation
+		// (res was reconciled against it); a spec change in the meantime has already queued a
+		// fresh reconcile.
+		ns, name := gw.Namespace, gw.Name
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			live, gerr := c.gwcs.GatewayV1().Gateways(ns).Get(ctx, name, metav1.GetOptions{})
+			if gerr != nil {
+				return gerr
+			}
+			changed := apimeta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+				Type: string(gatewayv1.GatewayConditionAccepted), Status: accStatus,
+				Reason: accReason, Message: accMsg, ObservedGeneration: gen,
+			})
+			changed = apimeta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+				Type: string(gatewayv1.GatewayConditionProgrammed), Status: progStatus,
+				Reason: progReason, Message: progMsg, ObservedGeneration: gen,
+			}) || changed
+			if !listenerStatusEqual(live.Status.Listeners, lstatuses) {
+				live.Status.Listeners = lstatuses
+				changed = true
+			}
+			if !changed {
+				return nil
+			}
+			_, uerr := c.gwcs.GatewayV1().Gateways(ns).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+			return uerr
+		})
+		if err != nil {
 			c.log.Warn("gateway: update Gateway status", "gateway", gwKey, "err", err)
 		}
 	}
@@ -259,8 +283,7 @@ func (c *Controller) writeRouteStatus(ctx context.Context, in Inputs, res Result
 			continue // this route does not reference any of our Gateways
 		}
 
-		cur := rt.DeepCopy()
-		gen := cur.Generation
+		gen := rt.Generation
 		accStatus := metav1.ConditionTrue
 		accReason := string(gatewayv1.RouteReasonAccepted)
 		accMsg := "Route accepted by cadish"
@@ -290,22 +313,34 @@ func (c *Controller) writeRouteStatus(ctx context.Context, in Inputs, res Result
 			}
 		}
 
-		changed := false
-		for _, pr := range ours {
-			ps := findOrAppendParent(&cur.Status.Parents, pr, ControllerName)
-			changed = apimeta.SetStatusCondition(&ps.Conditions, metav1.Condition{
-				Type: string(gatewayv1.RouteConditionAccepted), Status: accStatus,
-				Reason: accReason, Message: accMsg, ObservedGeneration: gen,
-			}) || changed
-			changed = apimeta.SetStatusCondition(&ps.Conditions, metav1.Condition{
-				Type: string(gatewayv1.RouteConditionResolvedRefs), Status: resStatus,
-				Reason: resReason, Message: resMsg, ObservedGeneration: gen,
-			}) || changed
-		}
-		if !changed {
-			continue
-		}
-		if _, err := c.gwcs.GatewayV1().HTTPRoutes(rt.Namespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{}); err != nil {
+		// Apply the desired per-parent conditions onto the LIVE route under RetryOnConflict:
+		// a stale-lister resourceVersion conflict re-reads and retries instead of being
+		// dropped until the next spec change.
+		ns, name := rt.Namespace, rt.Name
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			live, gerr := c.gwcs.GatewayV1().HTTPRoutes(ns).Get(ctx, name, metav1.GetOptions{})
+			if gerr != nil {
+				return gerr
+			}
+			changed := false
+			for _, pr := range ours {
+				ps := findOrAppendParent(&live.Status.Parents, pr, ControllerName)
+				changed = apimeta.SetStatusCondition(&ps.Conditions, metav1.Condition{
+					Type: string(gatewayv1.RouteConditionAccepted), Status: accStatus,
+					Reason: accReason, Message: accMsg, ObservedGeneration: gen,
+				}) || changed
+				changed = apimeta.SetStatusCondition(&ps.Conditions, metav1.Condition{
+					Type: string(gatewayv1.RouteConditionResolvedRefs), Status: resStatus,
+					Reason: resReason, Message: resMsg, ObservedGeneration: gen,
+				}) || changed
+			}
+			if !changed {
+				return nil
+			}
+			_, uerr := c.gwcs.GatewayV1().HTTPRoutes(ns).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+			return uerr
+		})
+		if err != nil {
 			c.log.Warn("gateway: update HTTPRoute status", "route", rk, "err", err)
 		}
 	}

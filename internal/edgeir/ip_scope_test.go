@@ -83,7 +83,7 @@ func TestIPScopedCacheKeyFailsOpen(t *testing.T) {
 }
 
 // TestInlineIPDoesNotPanic (R02): an INLINE `ip` matcher (`pass ip 10.0.0.0/8`) previously
-// PANICKED edgeView() and crashed `cadish edge build`. It now projects as a ServerOnly inline
+// PANICKED factView() and crashed `cadish edge build`. It now projects as a ServerOnly inline
 // `ip` matcher; the pass fails open. No panic, ForcedPass bumped.
 func TestInlineIPDoesNotPanic(t *testing.T) {
 	const src = `example.com {

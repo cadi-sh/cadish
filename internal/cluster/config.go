@@ -84,11 +84,56 @@ func (f Fallback) String() string {
 	}
 }
 
+// PeerStore selects whether a peer-sourced read-through response (#7) is TEED into
+// this node's local cache. It exists to resolve the read_through replication
+// tradeoff (CAD-52): client load balancing spreads requests across nodes (not
+// hash-by-key), so any node that serves key K after a peer read stores K locally —
+// a popular key replicates toward every node and a region's effective cache
+// capacity trends to 1× per node instead of "cached once per region".
+type PeerStore int
+
+const (
+	// PeerStoreLocal (the DEFAULT) tees a peer read-through hit into the local
+	// tiers — the historical behavior. Every node that serves a key ends up holding
+	// it: lowest latency on a repeat (a local HIT, no peer hop) at the cost of N×
+	// storage for a hot key. Changing away from this default is a topology decision
+	// the operator makes consciously; the knob only makes the alternative possible.
+	PeerStoreLocal PeerStore = iota
+	// PeerStoreNone serves a peer read-through response THROUGH to the client without
+	// committing it locally — the owning peer keeps the only copy, so region cache
+	// capacity stays ~1× (no replication). The cost is an extra peer hop on every
+	// subsequent hit for that key on a non-owner node (it never becomes a local HIT).
+	// It reuses the server's existing non-stored serve path (the same one a
+	// non-cacheable response takes), so no in-flight cache writer is opened.
+	PeerStoreNone
+)
+
+// String renders the peer_store keyword.
+func (p PeerStore) String() string {
+	switch p {
+	case PeerStoreNone:
+		return "none"
+	default:
+		return "local"
+	}
+}
+
 // Config is a parsed `cluster { … }` membership block.
 type Config struct {
 	// Self is this node's own peer URL (must appear in Peers). It identifies which
 	// ring node is "us" for ownership decisions and is excluded from peer fetches.
 	Self string
+	// Listen is the OPTIONAL `listen <ip:port>` address of a DEDICATED plain-HTTP peer
+	// listener this node opens for inbound peer read-through / owner-route traffic. It
+	// exists for the standalone-TLS bare-metal topology, where the data plane is a :80
+	// HTTP→HTTPS redirect + a :443 TLS listener and NEITHER can carry plain peer reads:
+	// a peer dialing :80 is 301'd, and a peer dialing https://IP:443 fails cert
+	// verification against an IP. `self`/`peers` then point at this dedicated port. Empty
+	// (the default / k8s topology) means peers reach this node on the plain data listener
+	// (`-addr`), which only works when the node does NOT terminate TLS. See
+	// ValidatePeerReachable. The listener serves ONLY marker-carrying peer traffic
+	// (server.peerListenHandler); it is NOT a general TLS bypass.
+	Listen string
 	// Peers are the peer cadish node targets (static URLs and/or dns://, k8s://
 	// discovery), parsed with the same lb.Target syntax as upstream `to`. At least
 	// one required; Self must be among them.
@@ -100,6 +145,11 @@ type Config struct {
 	Mode Mode
 	// Fallback selects owner-mode behavior on owner-down (default degraded).
 	Fallback Fallback
+	// PeerStore selects whether a peer-sourced read-through response is stored locally
+	// (default PeerStoreLocal — the historical tee-into-local-cache behavior). It only
+	// affects the read-through path (#7); owner mode reverse-proxies to the owner and
+	// never tees a peer response, so the knob is inert there. See PeerStore.
+	PeerStore PeerStore
 	// Health is the active peer-health probe spec (reused verbatim from lb). Nil
 	// disables active probing (peers are then always eligible).
 	Health *lb.HealthSpec

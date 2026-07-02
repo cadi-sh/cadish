@@ -1,0 +1,26 @@
+{
+  "name": "80-shortcircuit-headers",
+  "cadishfile": "example.com {\n    respond /maintenance 503 \"Down for maintenance\" {\n        header Retry-After 120\n        header Cache-Control no-store\n        header Content-Type \"text/html; charset=utf-8\"\n    }\n    @lang cookie lang es\n    redirect @lang 302 https://es.example.com{uri} no_store {\n        header X-Redirect-By cadish\n        header Vary Cookie\n    }\n    redirect ^/p/(\\d+)$ 301 https://example.com/product/$1 {\n        header +Link \"</a>; rel=one\"\n        header +Link \"</b>; rel=two\"\n        header -X-Debug\n    }\n    cache_ttl default ttl 1m\n}",
+  "cases": [
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/maintenance" },
+      "origin": { "status": 0 },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/news", "header": { "Cookie": ["lang=es"] } },
+      "origin": { "status": 0 },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/p/42" },
+      "origin": { "status": 0 },
+      "cacheStatus": "MISS"
+    },
+    {
+      "request": { "method": "GET", "host": "example.com", "path": "/about" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "HIT"
+    }
+  ]
+}

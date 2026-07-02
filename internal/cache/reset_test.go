@@ -48,13 +48,18 @@ func TestStoreResetEmptiesReloadedDiskTier(t *testing.T) {
 	if _, _, ok := s1.GetTier("host\x1f/p"); ok {
 		t.Fatal("after Reset: blob still present in reopened store")
 	}
-	// Blob files removed.
-	ents, _ := os.ReadDir(filepath.Join(dir, "blobs"))
-	for _, e := range ents {
-		if e.Name() != "" && e.Name()[0] != '.' {
-			t.Fatalf("after Reset: stray blob file %q remains", e.Name())
+	// Blob files removed. CAD-48: blobs now live at blobs/<aa>/<bb>/<hash>, so walk the
+	// tree recursively and assert no committed blob file (a 64-hex name) survives — the
+	// layout marker (.layout) and the now-empty wip/ + fan-out dirs may remain.
+	_ = filepath.WalkDir(filepath.Join(dir, "blobs"), func(p string, e os.DirEntry, err error) error {
+		if err != nil || e.IsDir() {
+			return nil
 		}
-	}
+		if isBlobName(e.Name()) {
+			t.Fatalf("after Reset: stray blob file %q remains", p)
+		}
+		return nil
+	})
 	if err := s1.Close(); err != nil {
 		t.Fatalf("Close s1: %v", err)
 	}

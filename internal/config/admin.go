@@ -11,6 +11,10 @@ import (
 // only recognised value is `off`, which disables the in-memory access-log fan-out
 // hub. Absent (the default) returns false (hub on). A value other than `off`, or
 // the wrong arity, is a positioned config error.
+//
+// GLOBAL-BLOCK CONSUMER: reads the top-level `access_log` directive from f.Global.Body —
+// keyword MUST be in cadishfile.GlobalBlockDirectives (the allowlist; a config-package
+// guard test enforces it). See CAD-62.
 func accessLogOffFromFile(f *cadishfile.File) (bool, error) {
 	if f == nil || f.Global == nil {
 		return false, nil
@@ -38,6 +42,10 @@ func accessLogOffFromFile(f *cadishfile.File) (bool, error) {
 // lenient single-site fallback (which serves ANY Host from the only site). Absent
 // (the default) returns false — lenient routing, unchanged behavior. Any argument is
 // a positioned config error (it is a bare toggle).
+//
+// GLOBAL-BLOCK CONSUMER: reads the top-level `strict_host` directive from f.Global.Body —
+// keyword MUST be in cadishfile.GlobalBlockDirectives (the allowlist; a config-package
+// guard test enforces it). See CAD-62.
 func strictHostFromFile(f *cadishfile.File) (bool, error) {
 	if f == nil || f.Global == nil {
 		return false, nil
@@ -85,6 +93,10 @@ type AdminConfig struct {
 // `admin { … }` block lives inside the leading global options block ("{ … }" at
 // the top of the file), Caddy-style. Returns (nil, nil) when no admin block is
 // present. A malformed block returns a positioned error.
+//
+// GLOBAL-BLOCK CONSUMER: reads the top-level `admin` directive from f.Global.Body —
+// keyword MUST be in cadishfile.GlobalBlockDirectives (the allowlist; a config-package
+// guard test enforces it). See CAD-62.
 func adminFromFile(f *cadishfile.File) (*AdminConfig, error) {
 	if f == nil || f.Global == nil {
 		return nil, nil

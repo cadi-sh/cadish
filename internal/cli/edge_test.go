@@ -511,7 +511,7 @@ func TestEdgeBuildFailsOnUntranslatableRedirectRegex(t *testing.T) {
 }
 
 // TestEdgeBuildInlineIPNoPanic (R02): an INLINE `ip` matcher must not panic `cadish edge build`
-// (it previously crashed in edgeView). It now fails the build cleanly (exit 1, fail-open).
+// (it previously crashed in factView). It now fails the build cleanly (exit 1, fail-open).
 func TestEdgeBuildInlineIPNoPanic(t *testing.T) {
 	const src = `example.com {
     pass ip 10.0.0.0/8

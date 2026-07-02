@@ -5,7 +5,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/b/page",
+      "cacheKey": "1\u001fexample.com\u001f/b/page",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -42,7 +42,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/a/page\u001fUS",
+      "cacheKey": "0\u001fexample.com\u001f/a/page\u001fUS",
       "purge": null,
       "reqHeaderOps": []
     },

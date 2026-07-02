@@ -43,7 +43,9 @@ rules:
 - apiGroups: ["gateway.networking.k8s.io"]
   resources: ["gatewayclasses/status", "gateways/status", "httproutes/status"]
   verbs: ["update", "patch"]
-# Services (backendRef resolution; and, later, a publish-address read for Gateway addresses).
+# Services (backendRef resolution; the Layer-1 resolver's Service informer, which
+# disambiguates a multi-port Service referenced by port NUMBER from its spec, CAD-11;
+# and, later, a publish-address read for Gateway addresses).
 - apiGroups: [""]
   resources: ["services"]
   verbs: ["get", "list", "watch"]

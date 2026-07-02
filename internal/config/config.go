@@ -124,6 +124,16 @@ type Config struct {
 	// controller, so this config's Start/Close never touch it. Tests inject a fake so a
 	// k8s:// config compiles offline.
 	injectedResolver lb.EndpointResolver
+
+	// GlobalDirectiveWarnings are load-time WARNINGS for every top-level directive in
+	// the leading global-options block that no consumer reads — dead config that loads
+	// clean but never takes effect (the CAD-62 trap: a global `trust_proxy` that
+	// silently did nothing behind Cloudflare). Computed at load via
+	// cadishfile.UnconsumedGlobalDirectives — the SAME detector `cadish check` uses, so
+	// check and run agree — and surfaced by the `cadish run` command as log.Warn lines
+	// (the config still loads; these are observability only, mirroring
+	// AdminExposureWarning). Empty for a clean config.
+	GlobalDirectiveWarnings []string
 }
 
 // k8sClient is the subset of *k8s.Client that config depends on (lets tests inject
@@ -351,12 +361,15 @@ func LoadStringWithOptions(name, src string, opts LoadOptions) (*Config, error) 
 // LoadString (in-memory → here). name is the diagnostic source name; baseDir is the
 // directory imports/geo file paths resolve against; opts carries run-time knobs.
 func loadFromSource(name, src, baseDir string, opts LoadOptions) (*Config, error) {
-	file, err := cadishfile.Parse(name, []byte(src))
+	// Parse (+ {$ENV} substitution) through the content-hash parse cache so a
+	// byte-identical reload — the SIGHUP path re-reads the same file every signal —
+	// skips the tokenize+parse front end and reuses the previously parsed AST. Only
+	// env-free sources are cached, so a changed environment with identical bytes is
+	// always re-resolved (see parsecache.go for the full soundness argument).
+	file, err := parseCadishfile(name, src)
 	if err != nil {
 		return nil, err
 	}
-	// Resolve {$ENV} placeholders against the process environment before compiling.
-	cadishfile.SubstituteEnv(file, os.LookupEnv)
 
 	// Parse the optional `admin { … }` global block (the opt-in dashboard surface).
 	admin, err := adminFromFile(file)
@@ -407,6 +420,16 @@ func loadFromSource(name, src, baseDir string, opts LoadOptions) (*Config, error
 	}
 
 	cfg := &Config{Admin: admin, Security: security, AccessLogOff: accessLogOff, StrictHost: strictHost, ProxyProtocol: proxyProto, Server: serverOpts, ConfigPath: name, kubeconfig: opts.Kubeconfig, injectedResolver: opts.EndpointResolver}
+
+	// Load-time observability for the CAD-62 trap: warn on every TOP-LEVEL directive in
+	// the leading global-options block that no consumer reads (dead config that loads
+	// clean but never applies — e.g. a global `trust_proxy`). This is the SAME shared
+	// detector `cadish check` uses (cadishfile.UnconsumedGlobalDirectives), so check and
+	// run never disagree. It does not fail the load — the `cadish run` command surfaces
+	// these as log.Warn lines (mirroring AdminExposureWarning).
+	for _, iss := range cadishfile.UnconsumedGlobalDirectives(file) {
+		cfg.GlobalDirectiveWarnings = append(cfg.GlobalDirectiveWarnings, iss.Pos.String()+": "+iss.Message())
+	}
 	for _, site := range sites {
 		rs, tlsCfg, err := cfg.buildSite(site, baseDir)
 		if err != nil {
@@ -610,6 +633,41 @@ func (c *Config) StartShared(ctx context.Context) error {
 // observability (the admin dashboard reads each pool's HealthSnapshot). The slice
 // is the live backing slice; callers must treat it as read-only.
 func (c *Config) Pools() []*lb.Upstream { return c.pools }
+
+// Clusters returns every cluster.Membership across all sites (read-only). The server
+// uses it at startup to validate that each membership's `self` port is served by a
+// listener the process will open (cluster.Config.ValidatePeerReachable).
+func (c *Config) Clusters() []*cluster.Membership { return c.clusters }
+
+// ClusterListenAddrs returns the DISTINCT dedicated peer-listener addresses declared by
+// `cluster { listen … }` across all sites, in first-seen order. The server opens one
+// plain-HTTP peer listener per address at startup. Empty when no site declares `listen`
+// (the k8s / plain-data-listener topology).
+func (c *Config) ClusterListenAddrs() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range c.clusters {
+		a := m.ListenAddr()
+		if a != "" && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ClusterRegions returns the set of cluster regions (the X-Cadish-Peer marker values)
+// across all sites. The dedicated peer listener admits ONLY requests whose hop marker is
+// one of these regions (server.peerListenHandler), rejecting all other traffic.
+func (c *Config) ClusterRegions() map[string]struct{} {
+	out := make(map[string]struct{}, len(c.clusters))
+	for _, m := range c.clusters {
+		if r := m.Region(); r != "" {
+			out[r] = struct{}{}
+		}
+	}
+	return out
+}
 
 // TotalRAMCacheBytes is the sum of every site's configured RAM-tier cache budget.
 // It is the dominant component of cadish's live heap, so the run path uses it to size

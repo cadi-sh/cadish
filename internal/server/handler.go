@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"net/textproto"
 	"net/url"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -71,6 +70,40 @@ type reqInfo struct {
 	// serve helpers can record their decisions without a signature change. See
 	// tracer.go.
 	tr *traceRecord
+}
+
+// reqState threads the per-request datapath state across the ServeHTTP phase helpers
+// (buildRequest, securityGate, classifyRequest, serveShortCircuit, servePass,
+// serveCacheOrOrigin). It is stack-allocated once per request and MUST NOT escape — the
+// hot HIT path is alloc-counted (see BenchmarkServeHTTPHit); the phase methods take
+// *reqState but never retain it. The access-log reqInfo is deliberately NOT a field: it
+// stays a stack local threaded as its own argument (exactly as the deep serve helpers
+// already take it), because storing it here makes escape analysis heap-allocate it and
+// reintroduces a per-request alloc the hot path removed (BenchmarkServeHTTPHit stays at
+// its prior allocs/op). This mirrors the existing reqInfo/statusRecorder threading.
+type reqState struct {
+	r    *http.Request
+	w    http.ResponseWriter
+	rec  *statusRecorder
+	site *boundSite
+
+	preq *pipeline.Request
+	rd   pipeline.RequestDecision
+
+	// origClientCookie is the ORIGINAL, pre-filter client Cookie (snapshot before the
+	// cookie_allow / COOKIE-NORM strips) restored onto uncached origin-bound requests.
+	origClientCookie string
+	// origCookie is the ORIGINAL Cookie snapshot taken ONLY for an unsafe method, so the
+	// §4.4 sibling-GET invalidation can reconstruct the GET key. Empty for GET/HEAD.
+	origCookie string
+	// credentialed records a cache_credentialed match (the request-time credential bypass
+	// is skipped and the original cookie is forwarded to origin via a header op).
+	credentialed bool
+	// strictReject: the Host matched no site AND strict_host suppressed the fallback.
+	strictReject bool
+	// geoResolved guards the idempotent geo pre-pass (resolveGeo) so a security-gate hoist
+	// and the cache-key pre-pass share a single lookup.
+	geoResolved bool
 }
 
 // hopByHop are connection-scoped headers that must not be copied between the client
@@ -171,15 +204,71 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if site == nil {
+	rs := &reqState{r: r, w: w, rec: rec, site: site, strictReject: strictReject}
+
+	// No declared site matched the Host: 421 (strict_host) or the lenient 502/override.
+	if h.serveUnmatchedHost(rs) {
+		return
+	}
+	// RECV setup: the cluster-hop trust strip, the optional request-body cap, the pipeline
+	// request + trusted-proxy client IP, and Cookie canonicalization.
+	h.buildRequest(rs)
+
+	// SECURITY GATE (RECV step 1, design §1/§3): allow / deny / rate-limit before the
+	// cache key is computed, the cache is consulted, or the origin is dialed. Terminal on
+	// an enforced deny/throttle. Skipped entirely when the site configures no gate.
+	if h.securityGate(rs, info) {
+		return
+	}
+	// Classify the request: {device}, cookie_allow, the geo pre-pass, upstream-health
+	// injection, EvalRequest (route/pass/respond/purge + cache key), and the COOKIE-NORM
+	// derives_from strip. Populates rs.preq / rs.rd / rs.origClientCookie / rs.origCookie.
+	h.classifyRequest(rs, info)
+
+	// respond / redirect / purge: synthetic short-circuits of cache + origin. Terminal.
+	if h.serveShortCircuit(rs, info) {
+		return
+	}
+
+	// upgrade: a GENUINE connection-upgrade (WebSocket / `Connection: Upgrade`) request
+	// on a route that opted in via `upgrade @scope` is TUNNELLED — a NEW server path
+	// that bypasses LOOKUP/ORIGIN/cache and the Origin fetch interface entirely. The
+	// global hopByHop strip / buildOriginHeader stay UNTOUCHED (no header smuggling on
+	// the normal path); only this tunnel path forwards the upgrade headers, via the
+	// ReverseProxy. A non-upgrade request on an upgrade route is NOT tunnelled — it
+	// falls through to the plain pass path below (rd.Upgrade implies rd.Pass).
+	if rs.rd.Upgrade && isUpgradeRequest(r) {
+		h.serveUpgrade(rec, r, site, rs.preq, rs.rd, rs.origClientCookie, info)
+		return
+	}
+
+	// PASS / credential bypass (SAFE BY DEFAULT): an uncacheable route goes straight to
+	// origin (terminal). Otherwise it records the cache_credentialed cookie op and falls
+	// through, having stashed rs.credentialed for the cluster + lookup phase.
+	if h.servePass(rs, info) {
+		return
+	}
+
+	// LOOKUP + DELIVER: cluster ownership routing, the fresh/stale/miss classification,
+	// the client-forced-revalidation and unsafe-method serve guards, then serve from cache
+	// or fetch from origin. Terminal.
+	h.serveCacheOrOrigin(rs, info)
+}
+
+// serveUnmatchedHost answers a request whose Host matched no declared site. It returns
+// true (request fully handled) in that case; otherwise false, with rs.site guaranteed
+// non-nil for the phases that follow.
+func (h *Handler) serveUnmatchedHost(rs *reqState) bool {
+	if rs.site == nil {
+		rec := rs.rec
 		// strict_host: the Host matched no declared site address and the lenient
 		// single-site fallback was suppressed. 421 Misdirected Request (RFC 9110) is
 		// the correct answer — the request reached a server that is not configured to
 		// produce a response for this authority — and it never opens a cache entry for
 		// an undeclared Host (Host-confusion / cache-poisoning hardening).
-		if strictReject {
+		if rs.strictReject {
 			writeStatus(rec, http.StatusMisdirectedRequest, "no site configured for host")
-			return
+			return true
 		}
 		// No declared site matched (lenient, non-strict_host case). The core server answers
 		// 502 Bad Gateway; the Gateway data plane opts into 404 (GW-P1) via
@@ -190,8 +279,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = h.unmatchedHostStatus
 		}
 		writeStatus(rec, status, "no site configured for host")
-		return
+		return true
 	}
+	return false
+}
+
+// buildRequest runs RECV setup: the cluster-hop trust strip, the optional request-body
+// cap, the pipeline request build, the trusted-proxy client IP, and Cookie
+// canonicalization. It populates rs.preq.
+func (h *Handler) buildRequest(rs *reqState) {
+	r, site := rs.r, rs.site
 
 	// TRUST-BOUNDARY STRIP for the cluster hop header (WS-B / R10). X-Cadish-Peer is an
 	// INTER-NODE loop guard (a peer stamps it before forwarding so the receiving peer
@@ -223,7 +320,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// so net/http can close the connection on overflow.
 	if h.maxBodyBytes > 0 && r.Body != nil {
 		if m := methodOf(r); m != http.MethodGet && m != http.MethodHead {
-			r.Body = http.MaxBytesReader(w, r.Body, h.maxBodyBytes)
+			r.Body = http.MaxBytesReader(rs.w, r.Body, h.maxBodyBytes)
 		}
 	}
 
@@ -240,37 +337,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			preq.ClientIP = ip.String()
 		}
 	}
-	// geo pre-pass: resolve the real client IP (trusted-proxy aware) and the geo
-	// classes, only when the site varies on geo (a {geo}/{geo.continent}/{geo.region}
-	// token or a `geo` matcher — all gated by UsesGeoToken) and a geo source is
-	// configured. Continent is derived from the country via an in-tree table (no
-	// GeoIP dep); region comes from a configured upstream header (no bundled GeoIP DB).
-	// Runs at most once per request (guarded by geoResolved) so a security gate that
-	// uses a geo matcher can hoist it before EvalSecurity without paying for it twice.
-	geoResolved := false
-	resolveGeo := func() {
-		if geoResolved || site.Geo == nil || !site.Pipeline.UsesGeoToken() {
-			return
-		}
-		geoResolved = true
-		ip := geo.ClientIP(r.RemoteAddr, r.Header, site.TrustedProxies)
-		// Header-sourced geo (CF-IPCountry / CF-Region) is client-spoofable, so honor
-		// it ONLY when the immediate peer is a trusted proxy — the same trust model as
-		// X-Forwarded-For / geo.ClientIP. From an untrusted/direct peer we pass a nil
-		// header so a header source returns Unknown (no geo-fence bypass, no
-		// attacker-chosen {geo} cache bucket); an IP-DB source still resolves off the
-		// trusted-proxy-aware client IP, unaffected. With no trust_proxy the peer is
-		// never trusted, so header geo requires trust_proxy by design.
-		hdr := r.Header
-		if !geo.PeerTrusted(r.RemoteAddr, site.TrustedProxies) {
-			hdr = nil
-		}
-		preq.Geo = site.Geo.Lookup(ip, hdr)
-		preq.GeoContinent = geo.Continent(preq.Geo)
-		if site.GeoRegion != nil {
-			preq.GeoRegion = site.GeoRegion.Lookup(ip, hdr)
-		}
-	}
+	rs.preq = preq
+
 	// COOKIE CANONICALIZATION (security, cross-user leak): collapse a multi-line Cookie
 	// header into ONE line BEFORE anything reads it — the security gate, the credential
 	// bypass, the cache key, and the origin fetch. A raw client can split its cookies across
@@ -282,69 +350,119 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// shared key. Joining the raw lines (not re-parsing via net/http, which would drop a
 	// JSON cookie value the cookie_json matcher must still see) makes every reader agree.
 	canonicalizeRequestCookies(r.Header)
+}
 
-	// SECURITY GATE: the FIRST step of RECV (design §1/§3). It runs before the cache
-	// key is computed, before the cache is consulted, and before the origin is dialed,
-	// so an enforced `deny` touches NEITHER cache NOR origin. The whole gate is skipped
-	// (one cheap branch) when the site configures no allow/deny rules (zero cost).
-	// Security is SERVER-ONLY — this gate never runs at Cadish Edge (design §2.15).
-	if site.Pipeline.UsesSecurityGate() {
-		// Resolve the REAL client IP for the `ip` matcher via the SAME trusted-proxy/XFF
-		// logic as {geo} (decision #16) — never the immediate peer. Done only when a
-		// security gate is configured (gated above), so non-security sites pay nothing.
-		preq.RealClientIP = geo.ClientIP(r.RemoteAddr, r.Header, site.TrustedProxies)
-		// A geo-based allow/deny matcher reads preq.Geo/GeoContinent/GeoRegion; those
-		// must be populated BEFORE EvalSecurity or the matcher sees "" and silently
-		// fails open. Resolve the geo classes up front when the site uses a geo token;
-		// resolveGeo is idempotent so the pre-pass below is then a no-op.
-		resolveGeo()
-		sec := site.Pipeline.EvalSecurity(preq)
-		info.tr.note("SECURITY", securityTrace(sec))
-		switch {
-		case sec.Block:
-			info.cacheStatus = "DENY"
-			h.metrics.RecordSecurity("deny", sec.Rule)
-			h.audit(r, "deny", true, sec.Rule, preq.RealClientIP.String(), sec.Status)
-			writeStatus(rec, sec.Status, "forbidden")
-			return
-		case sec.Monitor:
-			// monitor mode: a deny WOULD have fired; record the would-block and pass.
-			h.metrics.RecordSecurity("monitor", sec.Rule)
-			h.audit(r, "deny", false, sec.Rule, preq.RealClientIP.String(), sec.Status)
-			if h.log != nil {
-				h.log.Warn("security would-block (monitor)", "rule", sec.Rule, "host", r.Host, "path", r.URL.Path, "client", preq.RealClientIP.String())
-			}
-		case sec.Allow:
-			h.metrics.RecordSecurity("allow", sec.Rule)
-		case sec.RateLimit != nil:
-			// RATE LIMIT (WAF v1b): the pure gate identified the rule + computed the
-			// bucket key; the server's in-memory token bucket does the counting. The key
-			// is namespaced per site so two sites never share a bucket. On a throttle we
-			// return 429 + Retry-After, touching NEITHER cache NOR origin (same guarantee
-			// as deny). In monitor mode we record a would-429 and PASS.
-			hit := sec.RateLimit
-			d := h.limiter.Allow(site.rateLimitKey(hit.Key), ratelimit.Rule{RatePerSec: hit.RatePerSec, Burst: hit.Burst})
-			info.tr.note("RATELIMIT", rateLimitTrace(hit, d))
-			if !d.OK {
-				if hit.Monitor {
-					h.metrics.RecordRateLimit("monitor", hit.Rule)
-					h.audit(r, "ratelimit", false, hit.Rule, preq.RealClientIP.String(), http.StatusTooManyRequests)
-					if h.log != nil {
-						h.log.Warn("rate limit would-429 (monitor)", "rule", hit.Rule, "host", r.Host, "path", r.URL.Path, "client", preq.RealClientIP.String())
-					}
-				} else {
-					info.cacheStatus = "RATELIMIT"
-					h.metrics.RecordRateLimit("throttle", hit.Rule)
-					h.audit(r, "ratelimit", true, hit.Rule, preq.RealClientIP.String(), http.StatusTooManyRequests)
-					rec.Header().Set("Retry-After", strconv.Itoa(ratelimit.RetryAfterSeconds(d.RetryAfter)))
-					writeStatus(rec, http.StatusTooManyRequests, "too many requests")
-					return
+// resolveGeo is the geo pre-pass: resolve the real client IP (trusted-proxy aware) and
+// the geo classes, only when the site varies on geo (a {geo}/{geo.continent}/{geo.region}
+// token or a `geo` matcher — all gated by UsesGeoToken) and a geo source is configured.
+// Continent is derived from the country via an in-tree table (no GeoIP dep); region comes
+// from a configured upstream header (no bundled GeoIP DB). Idempotent (guarded by
+// rs.geoResolved) so a security-gate hoist and the cache-key pre-pass share one lookup.
+func (h *Handler) resolveGeo(rs *reqState) {
+	site, preq, r := rs.site, rs.preq, rs.r
+	if rs.geoResolved || site.Geo == nil || !site.Pipeline.UsesGeoToken() {
+		return
+	}
+	rs.geoResolved = true
+	ip := geo.ClientIP(r.RemoteAddr, r.Header, site.TrustedProxies)
+	// Header-sourced geo (CF-IPCountry / CF-Region) is client-spoofable, so honor
+	// it ONLY when the immediate peer is a trusted proxy — the same trust model as
+	// X-Forwarded-For / geo.ClientIP. From an untrusted/direct peer we pass a nil
+	// header so a header source returns Unknown (no geo-fence bypass, no
+	// attacker-chosen {geo} cache bucket); an IP-DB source still resolves off the
+	// trusted-proxy-aware client IP, unaffected. With no trust_proxy the peer is
+	// never trusted, so header geo requires trust_proxy by design.
+	hdr := r.Header
+	if !geo.PeerTrusted(r.RemoteAddr, site.TrustedProxies) {
+		hdr = nil
+	}
+	preq.Geo = site.Geo.Lookup(ip, hdr)
+	preq.GeoContinent = geo.Continent(preq.Geo)
+	if site.GeoRegion != nil {
+		preq.GeoRegion = site.GeoRegion.Lookup(ip, hdr)
+	}
+}
+
+// securityGate runs the SECURITY GATE: the FIRST step of RECV (design §1/§3). It runs
+// before the cache key is computed, before the cache is consulted, and before the origin
+// is dialed, so an enforced `deny` touches NEITHER cache NOR origin. The whole gate is
+// skipped (one cheap branch) when the site configures no allow/deny rules (zero cost).
+// Security is SERVER-ONLY — this gate never runs at Cadish Edge (design §2.15). It returns
+// true (request fully handled) on an enforced deny or throttle.
+func (h *Handler) securityGate(rs *reqState, info *reqInfo) bool {
+	site, preq, rec, r := rs.site, rs.preq, rs.rec, rs.r
+	if !(site.Pipeline.UsesSecurityGate() || site.Pipeline.UsesIPMatcher()) {
+		return false
+	}
+	// Resolve the REAL client IP for the `ip` matcher via the SAME trusted-proxy/XFF
+	// logic as {geo} (decision #16) — never the immediate peer. Done when a security
+	// gate is configured OR an `ip` matcher is referenced from ANY scope (including a
+	// non-security respond/redirect/header/route/cache_key). Without the UsesIPMatcher
+	// arm, an `ip` matcher used outside the gate would read a zero Addr and silently
+	// fail open (a banned IP served); both predicates are computed once at Compile, so
+	// a site with neither pays nothing here.
+	preq.RealClientIP = geo.ClientIP(r.RemoteAddr, r.Header, site.TrustedProxies)
+	// A geo-based allow/deny matcher reads preq.Geo/GeoContinent/GeoRegion; those
+	// must be populated BEFORE EvalSecurity or the matcher sees "" and silently
+	// fails open. Resolve the geo classes up front when the site uses a geo token;
+	// resolveGeo is idempotent so the pre-pass below is then a no-op.
+	h.resolveGeo(rs)
+	sec := site.Pipeline.EvalSecurity(preq)
+	info.tr.note("SECURITY", securityTrace(sec))
+	switch {
+	case sec.Block:
+		info.cacheStatus = "DENY"
+		h.metrics.RecordSecurity("deny", sec.Rule)
+		h.audit(r, "deny", true, sec.Rule, preq.RealClientIP.String(), sec.Status)
+		writeStatus(rec, sec.Status, "forbidden")
+		return true
+	case sec.Monitor:
+		// monitor mode: a deny WOULD have fired; record the would-block and pass.
+		h.metrics.RecordSecurity("monitor", sec.Rule)
+		h.audit(r, "deny", false, sec.Rule, preq.RealClientIP.String(), sec.Status)
+		if h.log != nil {
+			h.log.Warn("security would-block (monitor)", "rule", sec.Rule, "host", r.Host, "path", r.URL.Path, "client", preq.RealClientIP.String())
+		}
+	case sec.Allow:
+		h.metrics.RecordSecurity("allow", sec.Rule)
+	case sec.RateLimit != nil:
+		// RATE LIMIT (WAF v1b): the pure gate identified the rule + computed the
+		// bucket key; the server's in-memory token bucket does the counting. The key
+		// is namespaced per site so two sites never share a bucket. On a throttle we
+		// return 429 + Retry-After, touching NEITHER cache NOR origin (same guarantee
+		// as deny). In monitor mode we record a would-429 and PASS.
+		hit := sec.RateLimit
+		d := h.limiter.Allow(site.rateLimitKey(hit.Key), ratelimit.Rule{RatePerSec: hit.RatePerSec, Burst: hit.Burst})
+		info.tr.note("RATELIMIT", rateLimitTrace(hit, d))
+		if !d.OK {
+			if hit.Monitor {
+				h.metrics.RecordRateLimit("monitor", hit.Rule)
+				h.audit(r, "ratelimit", false, hit.Rule, preq.RealClientIP.String(), http.StatusTooManyRequests)
+				if h.log != nil {
+					h.log.Warn("rate limit would-429 (monitor)", "rule", hit.Rule, "host", r.Host, "path", r.URL.Path, "client", preq.RealClientIP.String())
 				}
 			} else {
-				h.metrics.RecordRateLimit("pass", hit.Rule)
+				info.cacheStatus = "RATELIMIT"
+				h.metrics.RecordRateLimit("throttle", hit.Rule)
+				h.audit(r, "ratelimit", true, hit.Rule, preq.RealClientIP.String(), http.StatusTooManyRequests)
+				rec.Header().Set("Retry-After", strconv.Itoa(ratelimit.RetryAfterSeconds(d.RetryAfter)))
+				writeStatus(rec, http.StatusTooManyRequests, "too many requests")
+				return true
 			}
+		} else {
+			h.metrics.RecordRateLimit("pass", hit.Rule)
 		}
 	}
+	return false
+}
+
+// classifyRequest runs the {device} pre-pass, the cookie_allow filter, the geo pre-pass,
+// upstream-health injection, EvalRequest (RECV: route/pass/respond/purge + cache key), and
+// the COOKIE-NORM derives_from strip. It populates rs.rd, rs.origClientCookie and (for an
+// unsafe method) rs.origCookie.
+func (h *Handler) classifyRequest(rs *reqState, info *reqInfo) {
+	site, preq, r := rs.site, rs.preq, rs.r
+
 	// {device} pre-pass: classify the User-Agent into a bounded device class,
 	// whenever the site uses {device} at all — in the cache key OR reflected in a
 	// header/redirect value (UsesDeviceClassification). Gating on the cache-key-only
@@ -378,10 +496,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Header.Set("Cookie", filtered)
 		}
 	}
+	rs.origClientCookie = origClientCookie
 
 	// geo pre-pass for the cache key / `geo` matchers in EvalRequest. Idempotent:
 	// a no-op when the security gate above already resolved geo for its matcher.
-	resolveGeo()
+	h.resolveGeo(rs)
 	// upstream_healthy probe seam (HEALTH): inject the site's name→pool-liveness view so
 	// an `upstream_healthy NAME…` matcher (the AWS /aws-health-check probe) can answer
 	// 200/503 off live lb state — only when the pipeline references it (NeedsPoolHealth),
@@ -419,6 +538,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			info.tr.note("COOKIE-NORM", "stripped derives_from cookies post-key")
 		}
 	}
+	rs.rd = rd
+	rs.origCookie = origCookie
+}
+
+// serveShortCircuit answers the synthetic short-circuits — respond (synthetic body),
+// redirect (computed 3xx), and purge (freshness invalidation) — each of which bypasses
+// cache + origin. It returns true when one fired (request fully handled).
+func (h *Handler) serveShortCircuit(rs *reqState, info *reqInfo) bool {
+	rd, rec, r := rs.rd, rs.rec, rs.r
 
 	// respond: synthetic short-circuits cache + origin.
 	if rd.Synthetic != nil {
@@ -426,11 +554,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body := rd.Synthetic.Body
 		rec.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		rec.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		// Operator `{ header … }` block ops (CAD-3), applied AFTER the base headers so
+		// an explicit op may override the default Content-Type. The edge worker
+		// (entry.js) applies the same ops in the same order — keep in lockstep.
+		applyShortCircuitHeaderOps(rec.Header(), rd.Synthetic.Headers)
 		rec.WriteHeader(rd.Synthetic.Status)
 		if r.Method != http.MethodHead {
 			_, _ = io.WriteString(rec, body)
 		}
-		return
+		return true
 	}
 
 	// redirect: a computed 3xx (from a `redirect` rule) likewise short-circuits
@@ -445,8 +577,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// to another. Mirrors the original Varnish worker's lang-redirects.js pattern.
 			rec.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
 		}
+		// Operator `{ header … }` block ops (CAD-3), applied LAST — but Location is
+		// skipped inside the helper (belt to the compile-time rejection) so an op can
+		// never displace the authority-guarded redirect target. The edge worker
+		// (entry.js) applies the same ops in the same order — keep in lockstep.
+		applyShortCircuitHeaderOps(rec.Header(), rd.Redirect.Headers)
 		rec.WriteHeader(rd.Redirect.Status)
-		return
+		return true
 	}
 
 	// purge: an authorized purge invalidates the freshness marker(s) so the next
@@ -484,36 +621,33 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rec.Header().Set("X-Purge-Count", strconv.Itoa(matched))
 		}
 		writeStatus(rec, http.StatusOK, "purged")
-		return
+		return true
 	}
+	return false
+}
 
-	// upgrade: a GENUINE connection-upgrade (WebSocket / `Connection: Upgrade`) request
-	// on a route that opted in via `upgrade @scope` is TUNNELLED — a NEW server path
-	// that bypasses LOOKUP/ORIGIN/cache and the Origin fetch interface entirely. The
-	// global hopByHop strip / buildOriginHeader stay UNTOUCHED (no header smuggling on
-	// the normal path); only this tunnel path forwards the upgrade headers, via the
-	// ReverseProxy. A non-upgrade request on an upgrade route is NOT tunnelled — it
-	// falls through to the plain pass path below (rd.Upgrade implies rd.Pass).
-	if rd.Upgrade && isUpgradeRequest(r) {
-		h.serveUpgrade(rec, r, site, preq, rd, origClientCookie, info)
-		return
-	}
+// servePass enforces SAFE BY DEFAULT (security, AUTH-LEAK/COOKIE-LEAK): an explicit `pass`
+// rule OR a request carrying a credential the cache key does not cover (Authorization, or a
+// Cookie not exempted by `cookie_allow` — see BypassForCredentials) bypasses the shared
+// cache, never serving from / storing to it. Without the credential bypass a private
+// response for one user's cookie/token leaks to every other user. `cache_unsafe` does NOT
+// lift this — only keying by the credential, or `cookie_allow`-controlling the cookie, does.
+// Applied here (not in EvalRequest) so the portable pipeline decision stays unchanged; the
+// edge worker enforces the same rule. It returns true (request fully handled) on a bypass;
+// otherwise it records the cache_credentialed cookie op and rs.credentialed, then returns
+// false.
+//
+// cache_credentialed (D101): a request matching a `cache_credentialed @scope` makes caching
+// ORIGIN-AUTHORITATIVE — the request-time credential bypass is SKIPPED (the response rules
+// decide cacheability) and the original cookies are forwarded to origin for auth. Computed
+// once here; zero cost on a site without the directive (the call short-circuits on an empty
+// rule set). An explicit `pass` still wins (the operator said pass) — cache_credentialed
+// only overrides the implicit credential bypass.
+func (h *Handler) servePass(rs *reqState, info *reqInfo) bool {
+	site, preq, rd, rec, r := rs.site, rs.preq, rs.rd, rs.rec, rs.r
 
-	// SAFE BY DEFAULT (security, AUTH-LEAK/COOKIE-LEAK): an explicit `pass` rule OR a
-	// request carrying a credential the cache key does not cover (Authorization, or a
-	// Cookie not exempted by `cookie_allow` — see BypassForCredentials) bypasses the
-	// shared cache, never serving from / storing to it. Without the credential bypass a
-	// private response for one user's cookie/token leaks to every other user. `cache_unsafe`
-	// does NOT lift this — only keying by the credential, or `cookie_allow`-controlling the
-	// cookie, does. Applied here (not in EvalRequest) so the portable pipeline decision stays
-	// unchanged; the edge worker enforces the same rule.
-	// cache_credentialed (D101): a request matching a `cache_credentialed @scope` makes
-	// caching ORIGIN-AUTHORITATIVE — the request-time credential bypass is SKIPPED (the
-	// response rules decide cacheability) and the original cookies are forwarded to origin
-	// for auth. Computed once here; zero cost on a site without the directive (the call
-	// short-circuits on an empty rule set). An explicit `pass` still wins (the operator said
-	// pass) — cache_credentialed only overrides the implicit credential bypass.
 	credentialed := site.Pipeline.CacheCredentialedMatches(preq)
+	rs.credentialed = credentialed
 	if rd.Pass || (!credentialed && site.Pipeline.BypassForCredentials(preq)) {
 		info.cacheStatus = "PASS"
 		info.tr.lookup("PASS (bypass cache)")
@@ -527,9 +661,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// cannot contaminate a shared cache entry — the same reason the tunnel does it. Done
 		// ONLY on this uncached branch; the cacheable path below keeps the stripped cookie so
 		// the key + COOKIE-NORM collapse stays intact. A cookieless client synthesizes none.
-		restoreClientCookie(r.Header, origClientCookie)
+		restoreClientCookie(r.Header, rs.origClientCookie)
 		h.serveOrigin(rec, r, site, preq, rd, "", false, true /* bypassPeers: pass goes straight to origin */, pipeline.CacheStatusMiss, info)
-		return
+		return true
 	}
 
 	// cache_credentialed (D101): the credential bypass was SKIPPED above. The per-user routes
@@ -556,9 +690,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// The cluster owner-routing peer hop is handled separately (it copies r.Header, not
 	// rd.ReqHeaderOps): origClientCookie is threaded into proxyToPeer below.
 	if credentialed {
-		rd.ReqHeaderOps = prependCookieOp(rd.ReqHeaderOps, origClientCookie)
+		rd.ReqHeaderOps = prependCookieOp(rd.ReqHeaderOps, rs.origClientCookie)
+		rs.rd = rd
 	}
+	return false
+}
 
+// serveCacheOrOrigin is the terminal LOOKUP + DELIVER phase: cluster ownership routing, the
+// combined fresh/stale/miss classification, the client-forced-revalidation and unsafe-method
+// serve guards, then the fresh/stale serve-from-cache branches or the origin fetch.
+func (h *Handler) serveCacheOrOrigin(rs *reqState, info *reqInfo) {
+	site, preq, rd, rec, r := rs.site, rs.preq, rs.rd, rs.rec, rs.r
 	key := rd.CacheKey
 
 	// CLUSTER seam (#8 ownership routing): when this site is clustered and we are not
@@ -568,7 +710,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Returns true when it fully handled the request. Gated by site.Cluster != nil —
 	// a non-clustered cadish never enters here (zero cost). Read-through (#7) is NOT
 	// here: it runs via the origin chain on a local miss.
-	if site.Cluster != nil && h.clusterRoute(rec, r, site, preq.Path, info, credentialed, origClientCookie) {
+	if site.Cluster != nil && h.clusterRoute(rec, r, site, preq.Path, info, rs.credentialed, rs.origClientCookie) {
 		info.tr.note("CLUSTER", "routed to peer owner")
 		return
 	}
@@ -626,7 +768,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// nothing.
 	if !isSafeMethod(r.Method) {
 		info.tr.lookup("UNSAFE METHOD -> ORIGIN (not served from cache)")
-		getKey := h.siblingGetKey(site, preq, key, origCookie)
+		getKey := h.siblingGetKey(site, preq, key, rs.origCookie)
 		// SPEC-PASS-FORWARDS-COOKIES (Finding 2): this uncached unsafe-method write runs
 		// off the cache (never stored — doStore is gated on isSafeMethod), so the
 		// COOKIE-NORM / cookie_allow strip that normalized r.Header's Cookie for the cache
@@ -636,7 +778,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// siblingGetKey above is unaffected (it snapshots cookies via its own cloned
 		// header). SAFE: the response is never stored, so the per-user cookie cannot
 		// contaminate a shared cache entry.
-		restoreClientCookie(r.Header, origClientCookie)
+		restoreClientCookie(r.Header, rs.origClientCookie)
 		h.serveMiss(rec, r, site, preq, rd, key, info)
 		// A 4xx/5xx is NOT a success and must not invalidate (the write didn't land);
 		// only a 2xx/3xx does. rec.status holds the status actually written to the client.
@@ -650,13 +792,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch state {
 	case stateFresh:
 		info.tr.lookup("FRESH")
-		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHit, info) {
+		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHit, rd.Upstream, info) {
 			return
 		}
 		info.tr.lookup("FRESH marker but object evicted -> ORIGIN")
 	case stateStale:
 		info.tr.lookup("STALE (serve + background revalidate)")
-		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStale, info) {
+		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStale, rd.Upstream, info) {
 			h.triggerBgFetch(site, r, preq, rd, key)
 			return
 		}
@@ -705,7 +847,7 @@ func (h *Handler) serveMiss(rec *statusRecorder, r *http.Request, site *boundSit
 		return
 	}
 	if call.succeeded {
-		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHit, info) {
+		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHit, rd.Upstream, info) {
 			return
 		}
 	}
@@ -713,10 +855,42 @@ func (h *Handler) serveMiss(rec *statusRecorder, r *http.Request, site *boundSit
 	h.serveOrigin(rec, r, site, preq, rd, key, true, false, pipeline.CacheStatusMiss, info)
 }
 
+// Cache-served "upstream" labels (reqInfo.upstream / access log), as constants so a
+// HIT never concatenates "cache:"+tier per served response. (F7)
+const (
+	upstreamCacheRAM  = "cache:" + cache.TierRAM
+	upstreamCacheDisk = "cache:" + cache.TierDisk
+)
+
+// cacheUpstreamLabel maps a GetTier tier token to its "cache:<tier>" label without
+// allocating. GetTier only ever returns TierRAM/TierDisk on a hit; an unexpected
+// value falls back to a concat so the label is never silently wrong.
+func cacheUpstreamLabel(tier string) string {
+	switch tier {
+	case cache.TierRAM:
+		return upstreamCacheRAM
+	case cache.TierDisk:
+		return upstreamCacheDisk
+	default:
+		return "cache:" + tier
+	}
+}
+
+// agedStored is a freshness snapshot (freshness.agedStoredAt: stored-at instant +
+// corrected initial age) computed ONCE per HIT under the freshness RLock, then
+// threaded from serveFromCache into applyDeliver so the two do not each take the
+// same lock for the same data (F8). ok is false when the key has no marker.
+type agedStored struct {
+	storedAt   time.Time
+	initialAge time.Duration
+	ok         bool
+}
+
 // serveFromCache serves a cached object (with Range support) and returns true on a
 // successful serve. It returns false when the key is not actually in the store, so
-// the caller can fall through to the origin.
-func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key string, status pipeline.CacheStatus, info *reqInfo) bool {
+// the caller can fall through to the origin. upstream is the routed upstream the
+// caller already resolved (EvalRequest), threaded into the deliver phase (F2).
+func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key string, status pipeline.CacheStatus, upstream string, info *reqInfo) bool {
 	reader, tier, ok := site.Store.GetTier(key)
 	if !ok {
 		return false
@@ -726,15 +900,19 @@ func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *bou
 	// hand back an undecodable body, so fall through to a fresh origin fetch instead (the
 	// origin will negotiate this client's Accept-Encoding). Common clients all accept gzip, so
 	// this rarely fires; when it does it stays correct (the cache key doesn't partition by
-	// encoding, so we cannot serve a per-encoding variant from here).
-	if ce := reader.Meta.ContentEncoding; ce != "" && !clientAcceptsEncoding(r.Header.Get("Accept-Encoding"), ce) {
+	// encoding, so we cannot serve a per-encoding variant from here). Join ALL Accept-Encoding
+	// field lines (RFC 9110 §5.3) — Header.Get reads only the first line, which hid a coding a
+	// client split across lines (and diverged from the edge worker, whose Headers.get joins).
+	if ce := reader.Meta.ContentEncoding; ce != "" && !ClientAcceptsEncoding(strings.Join(r.Header.Values("Accept-Encoding"), ", "), ce) {
 		reader.Close()
 		return false
 	}
 	defer reader.Close()
 
 	info.cacheStatus = status.String()
-	info.upstream = "cache:" + tier
+	// Label the served-from-cache "upstream" without a per-HIT string concat: tier is
+	// always one of the two known tiers, so map it to a constant. (F7)
+	info.upstream = cacheUpstreamLabel(tier)
 	info.tr.note("SERVE", "from "+info.upstream)
 
 	hdr := rec.Header()
@@ -750,15 +928,27 @@ func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *bou
 	// ensureVaryForEncode appends Accept-Encoding when cadish compresses on delivery.
 	setIfNonEmpty(hdr, "Vary", reader.Meta.Vary)
 	hdr.Set("Accept-Ranges", "bytes")
-	// Age + Date (RFC 9111 §5.1): a shared cache reports how long the entry has been
-	// held so a downstream cache can compute freshness. Date is set to the serve
-	// instant (serveFromCache copies no origin headers, so the origin Date is not
-	// otherwise present). storedAt takes a shared RLock and is a no-op miss for an
-	// evicted/HFM key.
+	// Age + Date (RFC 9111 §5.1 / §4.2.3): a shared cache reports the object's CURRENT
+	// AGE so a downstream cache can compute freshness. Date is set to the serve instant
+	// (serveFromCache copies no origin headers, so the origin Date is not otherwise
+	// present). Age is the corrected initial age (how old the representation already was
+	// when cadish fetched it — folding in an origin `Age:` from a cache-tiering upstream)
+	// PLUS cadish's residence time (now − storedAt). Discarding initialAge (as the old
+	// code did) UNDERSTATES Age, so a downstream shared cache computing remaining
+	// freshness = max-age − Age retains the object past its true combined age, and Age
+	// regresses across the MISS→HIT boundary. initialAge is 0 for an object with no age
+	// signal (or one stored before this change), so the emitted Age is then just the
+	// residence time — identical to the prior behavior. This is the EMITTED signal only;
+	// cadish's own fresh/stale decision stays storedAt-based (the freshness index).
+	// agedStoredAt takes a shared RLock and is a no-op miss for an evicted/HFM key.
 	now := h.now()
 	hdr.Set("Date", h.httpDate(now))
-	if st, ok := h.fresh.storedAt(key); ok {
-		if age := int64(now.Sub(st).Seconds()); age >= 0 {
+	// One freshness RLock for both the Age header here and a possible `+cache_age`
+	// debug header in applyDeliver — the snapshot is threaded down (F8).
+	st, initialAge, aok := h.fresh.agedStoredAt(key)
+	aged := agedStored{storedAt: st, initialAge: initialAge, ok: aok}
+	if aok {
+		if age := int64((initialAge + now.Sub(st)).Seconds()); age >= 0 {
 			hdr.Set("Age", strconv.FormatInt(age, 10))
 		}
 	}
@@ -772,7 +962,7 @@ func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *bou
 		// response must advertise `private, max-age=N` downstream, never `public` (R13/D96).
 		setSharedFreshness(hdr, lt, reader.Meta.ForcedPrivate)
 	}
-	transforms, enc := h.applyDeliver(hdr, site, preq, status, key)
+	transforms, enc := h.applyDeliver(hdr, site, preq, status, key, upstream, aged)
 	info.tr.deliver(transforms)
 
 	// CONDITIONAL REQUEST -> 304 (RFC 9111 §4.3.2 / RFC 9110 §13.1): on a HIT for a
@@ -953,6 +1143,49 @@ func (h *Handler) serveFromCache(rec *statusRecorder, r *http.Request, site *bou
 // into the cache when store is true and the response is positively cacheable. It
 // returns true when a cacheable body was fully committed to the cache (the signal
 // the coalescer uses to let waiters read from cache).
+// correctedInitialAge computes an origin response's age at the moment cadish is about
+// to record it (RFC 9111 §4.2.3), so a later HIT can emit the TRUE combined age
+// downstream instead of restarting the clock from zero. This matters for cache-tiering
+// topologies (a Cloudflare edge tier, a cadish cluster peer, or an upstream CDN in front
+// of the origin) where the origin ITSELF sends `Age: N` / an old `Date:` — discarding
+// that age lets a downstream shared cache retain the object past its true combined age.
+//
+//	apparent_age        = max(0, response_time − Date)
+//	corrected_age_value = Age + response_delay
+//	initial_age         = max(apparent_age, corrected_age_value)
+//
+// response_time is approximated as the STORE instant (h.now() here, ≈ the freshEntry
+// storedAt this pairs with), matching how the HIT path measures residence as now −
+// storedAt; the two together reconstruct current_age. response_delay is the measured
+// request→response round-trip; the origin `Age:` header is the dominant term. A missing
+// / unparseable Date or Age contributes 0 (its term drops out), so an origin that sends
+// no age signal yields 0 — the HIT Age is then just the residence time, exactly as
+// before this change.
+func (h *Handler) correctedInitialAge(oh http.Header, responseDelay time.Duration) time.Duration {
+	responseTime := h.now()
+	var apparent time.Duration
+	if d := oh.Get("Date"); d != "" {
+		if dt, err := http.ParseTime(d); err == nil {
+			if a := responseTime.Sub(dt); a > 0 {
+				apparent = a
+			}
+		}
+	}
+	corrected := responseDelay
+	if corrected < 0 {
+		corrected = 0
+	}
+	if av := oh.Get("Age"); av != "" {
+		if secs, err := strconv.ParseInt(strings.TrimSpace(av), 10, 64); err == nil && secs > 0 {
+			corrected += time.Duration(secs) * time.Second
+		}
+	}
+	if apparent > corrected {
+		return apparent
+	}
+	return corrected
+}
+
 func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, rd pipeline.RequestDecision, key string, store bool, bypassPeers bool, status pipeline.CacheStatus, info *reqInfo) bool {
 	if info.cacheStatus == "" {
 		info.cacheStatus = status.String()
@@ -996,10 +1229,14 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 	// Attach the lb routing key (the {sticky} value) so a sticky/shard-by-key
 	// upstream pins this request to a backend; plain origins ignore it.
 	fetchCtx := h.routingCtx(r.Context(), site, rd.Upstream, r)
+	// response_delay (RFC 9111 §4.2.3): the request→response round-trip, folded into the
+	// corrected initial age at store time so a cache-tiering origin's `Age:` isn't lost.
+	fetchStart := h.now()
 	resp, err := o.Fetch(fetchCtx, oreq)
 	if err != nil {
-		return h.handleOriginError(rec, r, site, preq, key, store, err, info)
+		return h.handleOriginError(rec, r, site, preq, key, rd.Upstream, store, err, info)
 	}
+	respDelay := h.now().Sub(fetchStart)
 
 	// Between-bytes deadline (gap G5): an `upstream { timeout … between_bytes D }`
 	// sets a per-upstream body-stall budget that the origin stamps onto the Response.
@@ -1028,7 +1265,7 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 	// the deferred ir.Close().
 	if resp.Negative && key != "" && h.fresh.staleWithin(key) {
 		info.tr.note("MAX_STALE", "origin returned negative; serving last-good (HIT-STALE-ERROR)")
-		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStaleError, info) {
+		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStaleError, rd.Upstream, info) {
 			return false
 		}
 	}
@@ -1052,6 +1289,20 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 	// request method regardless of the key. (HEAD has no body to store; doStore is
 	// further short-circuited on the isHead branches below, so this only admits GET.)
 	doStore := store && key != "" && sd.Cacheable && cacheableStatus && isSafeMethod(r.Method)
+	// CAD-52: `peer_store none`. When this response was served THROUGH from a peer
+	// cadish node via cluster read-through (#7), and the cluster is configured not to
+	// replicate peer reads, do NOT tee it into the local cache — the owning peer keeps
+	// the only copy, so a hot key stays "cached once per region" instead of replicating
+	// to every node that serves it. Clearing doStore reuses the existing non-stored
+	// serve path below (no cache Writer is opened, tee stays nil), the same path a
+	// non-cacheable response already takes — so the coalescer sees an uncommitted
+	// serve, exactly as for any pass-through. FromPeer is only ever set on a peer
+	// read-through hit (a real-origin response leaves it false), so origin fetches are
+	// untouched. Default (`peer_store local`) keeps the historical tee.
+	if doStore && resp.FromPeer && !site.Cluster.StorePeerReads() {
+		doStore = false
+		info.tr.note("PEER_STORE_NONE", "peer read-through served through; not stored locally (peer_store none)")
+	}
 	info.tr.response(resp.StatusCode, sd, doStore) // RESP: ttl/grace/hfm/store
 
 	hdr := rec.Header()
@@ -1091,7 +1342,10 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 	if doStore {
 		setSharedFreshness(hdr, sd.TTL, sd.ForcedPrivate)
 	}
-	transforms, enc := h.applyDeliver(hdr, site, preq, status, key)
+	// Origin serve: status is a MISS, so the +cache_age/+cache_ttl_remaining branches
+	// never fire — no freshness snapshot to thread (zero agedStored). The upstream was
+	// resolved in EvalRequest (rd.Upstream). (F2/F8)
+	transforms, enc := h.applyDeliver(hdr, site, preq, status, key, rd.Upstream, agedStored{})
 	info.tr.deliver(transforms) // DELIVER: body transforms applied
 	if resp.ContentLength >= 0 {
 		hdr.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
@@ -1136,7 +1390,7 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 					if _, e := cw.Write(buf); e == nil {
 						if cw.Commit() == nil {
 							committed = true
-							h.fresh.store(key, sd.TTL, sd.Grace, sd.MaxStale)
+							h.fresh.storeAged(key, sd.TTL, sd.Grace, sd.MaxStale, h.correctedInitialAge(resp.Header, respDelay))
 						}
 					} else {
 						_ = cw.Abort()
@@ -1216,7 +1470,7 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 	complete := resp.ContentLength < 0 || n == resp.ContentLength
 	committed := tee.finish(copyErr, complete)
 	if committed {
-		h.fresh.store(key, sd.TTL, sd.Grace, sd.MaxStale)
+		h.fresh.storeAged(key, sd.TTL, sd.Grace, sd.MaxStale, h.correctedInitialAge(resp.Header, respDelay))
 	}
 	return committed
 }
@@ -1231,7 +1485,7 @@ func (h *Handler) serveOrigin(rec *statusRecorder, r *http.Request, site *boundS
 // client cancellation writes nothing. It returns true only when a negative entry
 // was committed — the signal the coalescer uses to let waiters read it from
 // cache.
-func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key string, store bool, err error, info *reqInfo) bool {
+func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key, upstream string, store bool, err error, info *reqInfo) bool {
 	// An HTTP origin attaches the LIVE non-2xx body + headers to a *StatusError so we
 	// can stream the origin's real error response (auth challenge, JSON envelope,
 	// maintenance page) verbatim instead of the bare synthetic. We OWN that body and
@@ -1267,7 +1521,7 @@ func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *
 	// returns false and we fall through to the normal error chain below.
 	if key != "" && h.fresh.staleWithin(key) {
 		info.tr.note("MAX_STALE", "origin failed; serving last-good (HIT-STALE-ERROR)")
-		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStaleError, info) {
+		if h.serveFromCache(rec, r, site, preq, key, pipeline.CacheStatusHitStaleError, upstream, info) {
 			return false
 		}
 	}
@@ -1323,7 +1577,7 @@ func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *
 	// cached failure that never reaches origin). For an unsafe method we skip the
 	// store and fall through to serve the status to THIS client only.
 	if store && key != "" && sd.Cacheable && isSafeMethod(r.Method) {
-		return h.storeAndServeNegative(rec, r, site, preq, key, code, sd)
+		return h.storeAndServeNegative(rec, r, site, preq, key, upstream, code, sd)
 	}
 
 	if notFound {
@@ -1364,7 +1618,7 @@ func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *
 	// `origin error` terminal; the synthetic below remains only for a genuine
 	// transport failure or no-backend (st == 0), where there is no upstream body.
 	if se != nil && se.Body != nil {
-		h.streamOriginError(rec, r, site, preq, key, se, sd.StripHeaders)
+		h.streamOriginError(rec, r, site, preq, key, upstream, se, sd.StripHeaders)
 		return false
 	}
 	writeStatus(rec, code, "origin error")
@@ -1398,7 +1652,7 @@ func (h *Handler) handleOriginError(rec *statusRecorder, r *http.Request, site *
 // must never reach the client. They are removed BEFORE applyDeliver, mirroring the 2xx
 // path (serveOrigin), so the forwarded error response strips them identically and an
 // origin that emits them on an error can never leak them.
-func (h *Handler) streamOriginError(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key string, se *origin.StatusError, stripHeaders []string) {
+func (h *Handler) streamOriginError(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key, upstream string, se *origin.StatusError, stripHeaders []string) {
 	body := se.Body
 	se.Body = nil // ownership transferred to the idle reader below
 	hdr := rec.Header()
@@ -1413,7 +1667,7 @@ func (h *Handler) streamOriginError(rec *statusRecorder, r *http.Request, site *
 	// respHeaderOps, CORS, cache-status). Body `replace` transforms returned here are
 	// intentionally NOT applied: the error body is streamed, never buffered, so a
 	// post-cache body replace cannot run without breaking the streaming model.
-	_, _ = h.applyDeliver(hdr, site, preq, pipeline.CacheStatusMiss, key)
+	_, _ = h.applyDeliver(hdr, site, preq, pipeline.CacheStatusMiss, key, upstream, agedStored{})
 	if se.ContentLength >= 0 {
 		hdr.Set("Content-Length", strconv.FormatInt(se.ContentLength, 10))
 	}
@@ -1452,7 +1706,7 @@ func (h *Handler) writeOnError(rec *statusRecorder, r *http.Request, oe *pipelin
 // response — is bodyless; this matches how a deleted object's 404 is represented.
 // Returning true tells the coalescer the entry is in cache so waiters read it
 // instead of re-hitting origin.
-func (h *Handler) storeAndServeNegative(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key string, code int, sd pipeline.ResponseDecision) bool {
+func (h *Handler) storeAndServeNegative(rec *statusRecorder, r *http.Request, site *boundSite, preq *pipeline.Request, key, upstream string, code int, sd pipeline.ResponseDecision) bool {
 	committed := false
 	meta := cache.ObjectMeta{Key: key, Status: code, Size: 0}
 	if cw, werr := site.Store.Writer(meta); werr == nil {
@@ -1471,7 +1725,7 @@ func (h *Handler) storeAndServeNegative(rec *statusRecorder, r *http.Request, si
 	}
 
 	hdr := rec.Header()
-	h.applyDeliver(hdr, site, preq, pipeline.CacheStatusMiss, key)
+	h.applyDeliver(hdr, site, preq, pipeline.CacheStatusMiss, key, upstream, agedStored{})
 	hdr.Set("Content-Length", "0") // bodyless negative entry; nothing to compress
 	rec.WriteHeader(code)
 	return committed
@@ -1514,8 +1768,26 @@ func (h *Handler) triggerBgFetch(site *boundSite, r *http.Request, preq *pipelin
 	// a strip-mode one — and does not touch the cache key.
 	fwdCookie := preq.Header.Get("Cookie")
 	go func() {
+		// Release the concurrency slot and clear the coalescing entry FIRST (registered
+		// before the recover, so on a panic they still run during unwind — a crashed
+		// refresh must not leak a bgSem token or wedge the key's inflight flag).
 		defer func() { <-h.bgSem }()
 		defer h.bg.end(key)
+		// Panic recovery (crash-safety): unlike the foreground path, this goroutine is
+		// detached — the client already has its stale body — so an unrecovered panic in
+		// revalidate (EvalResponse / origin.Fetch / cache.Writer / io.Copy / tee.finish)
+		// would propagate to the top of the goroutine and crash the WHOLE process, killing
+		// every live connection. Contain it here exactly as ServeHTTP's guard does: count
+		// it and log it (there is no client response to write on this path). Registered
+		// LAST so it runs FIRST on unwind and recovers before the two cleanup defers above.
+		defer func() {
+			if v := recover(); v != nil {
+				h.metrics.IncInternalError()
+				if h.log != nil {
+					h.log.Error("recovered panic in background revalidation", "panic", v, "key", key)
+				}
+			}
+		}()
 		h.revalidate(site, &clone, rd, key, fwdCookie)
 	}()
 }
@@ -1551,6 +1823,7 @@ func (h *Handler) revalidate(site *boundSite, preq *pipeline.Request, rd pipelin
 	}
 	oPath, oQuery := originTarget(preq.Path, rawQueryOf(preq), rd.Rewrite)
 	oreq := &origin.Request{Method: http.MethodGet, Key: oPath, RawQuery: oQuery, Header: buildOriginHeader(base, rd.ReqHeaderOps, fwd), ClientHost: pipeline.NormalizeHost(preq.Host)}
+	fetchStart := h.now() // response_delay for the corrected initial age (RFC 9111 §4.2.3)
 	resp, err := o.Fetch(ctx, oreq)
 	if err != nil {
 		notFound := errors.Is(err, origin.ErrNotFound)
@@ -1584,6 +1857,7 @@ func (h *Handler) revalidate(site *boundSite, preq *pipeline.Request, rd pipelin
 		return
 	}
 	defer resp.Body.Close()
+	respDelay := h.now().Sub(fetchStart)
 
 	sd := site.Pipeline.EvalResponse(preq, resp.StatusCode, resp.Header)
 	if !sd.Cacheable || resp.StatusCode != http.StatusOK {
@@ -1610,7 +1884,7 @@ func (h *Handler) revalidate(site *boundSite, preq *pipeline.Request, rd pipelin
 	n, copyErr := io.Copy(io.Discard, tee)
 	complete := resp.ContentLength < 0 || n == resp.ContentLength
 	if tee.finish(copyErr, complete) {
-		h.fresh.store(key, sd.TTL, sd.Grace, sd.MaxStale)
+		h.fresh.storeAged(key, sd.TTL, sd.Grace, sd.MaxStale, h.correctedInitialAge(resp.Header, respDelay))
 	}
 }
 
@@ -1621,8 +1895,10 @@ func (h *Handler) revalidate(site *boundSite, preq *pipeline.Request, rd pipelin
 // applyDeliver returns the deliver decision's body transforms (empty when none)
 // and its compression policy (nil when no `encode` is configured), so the caller
 // can apply them to the response body it is about to write.
-func (h *Handler) applyDeliver(hdr http.Header, site *boundSite, preq *pipeline.Request, status pipeline.CacheStatus, key string) ([]pipeline.Replacement, *pipeline.EncodeDecision) {
-	dd := site.Pipeline.EvalDeliver(preq, hdr, status)
+func (h *Handler) applyDeliver(hdr http.Header, site *boundSite, preq *pipeline.Request, status pipeline.CacheStatus, key, upstream string, aged agedStored) ([]pipeline.Replacement, *pipeline.EncodeDecision) {
+	// EvalDeliverUpstream (not EvalDeliver): the routed upstream was already resolved
+	// in EvalRequest and threaded here, so we skip re-running the route-matcher walk. (F2)
+	dd := site.Pipeline.EvalDeliverUpstream(preq, hdr, status, upstream)
 	applyHeaderOps(hdr, dd.RespHeaderOps)
 	if dd.StripCookies {
 		hdr.Del("Set-Cookie")
@@ -1642,13 +1918,29 @@ func (h *Handler) applyDeliver(hdr http.Header, site *boundSite, preq *pipeline.
 	}
 	// `header +cache_age NAME` (debug): emit the object's age in whole seconds
 	// on a cache HIT (fresh or stale). Omitted on MISS/bypass (no stored age).
-	// Reuses the freshness index storedAt so the value matches the standard Age
-	// header the server sets in serveFromCache — zero extra work when not configured.
+	// Reuses the freshness index (incl. the corrected initial age, RFC 9111 §4.2.3)
+	// so the value matches the standard Age header the server sets in serveFromCache —
+	// zero extra work when not configured.
 	if dd.CacheAgeHeader != "" && (status == pipeline.CacheStatusHit || status == pipeline.CacheStatusHitStale) {
-		if st, ok := h.fresh.storedAt(key); ok {
-			if age := int64(h.now().Sub(st).Seconds()); age >= 0 {
+		// Reuse the freshness snapshot serveFromCache already took under the shared
+		// RLock (for the Age header) instead of re-locking for the same data (F8). Only
+		// serveFromCache serves a HIT/HIT-STALE, and it always threads a computed
+		// snapshot; other applyDeliver callers pass a MISS status, so this branch (and
+		// the unset snapshot) is never reached from them.
+		if aged.ok {
+			if age := int64((aged.initialAge + h.now().Sub(aged.storedAt)).Seconds()); age >= 0 {
 				hdr.Set(dd.CacheAgeHeader, strconv.FormatInt(age, 10))
 			}
+		}
+	}
+	// `header +cache_ttl_remaining NAME` (debug): emit the object's REMAINING fresh TTL
+	// in whole seconds (expires − now, floored at 0) on a cache HIT (fresh or stale) —
+	// the Varnish X-TTL complement to +cache_age's X-Age. Omitted on MISS/bypass (no
+	// stored object); a stale-in-grace HIT reports 0. Reuses the freshness index so the
+	// value pairs exactly with +cache_age — zero extra work when not configured.
+	if dd.CacheTTLRemainingHeader != "" && (status == pipeline.CacheStatusHit || status == pipeline.CacheStatusHitStale) {
+		if rem, ok := h.fresh.remainingTTL(key, h.now()); ok {
+			hdr.Set(dd.CacheTTLRemainingHeader, strconv.FormatInt(int64(rem.Seconds()), 10))
 		}
 	}
 	return dd.Transforms, dd.Encode
@@ -1685,27 +1977,30 @@ func buildPipelineRequest(r *http.Request) *pipeline.Request {
 	}
 }
 
-// clientAcceptsEncoding reports whether a client's Accept-Encoding header accepts the given
+// ClientAcceptsEncoding reports whether a client's Accept-Encoding header accepts the given
 // content-coding. identity is always acceptable. A coding is accepted when it is listed with a
 // non-zero q-value, or a `*` is listed with non-zero q. An empty Accept-Encoding means the
 // client expressed no preference, which per RFC 9110 §12.5.3 means identity only — so a
 // non-identity coding is NOT accepted. Matching is case-insensitive on the token.
-func clientAcceptsEncoding(acceptEncoding, coding string) bool {
+//
+// acceptEncoding must be the header's COMBINED field-value (every field line joined with
+// ", " — RFC 9110 §5.3), the same view Headers.get gives the edge worker; passing only the
+// first line hides codings a client split across lines. Exported so the conformance
+// reference (test/conformance) calls THIS function instead of keeping a drifting copy;
+// edge/runtime/interpreter.js clientAcceptsEncoding is its byte-for-byte JS mirror.
+func ClientAcceptsEncoding(acceptEncoding, coding string) bool {
 	if coding == "" || strings.EqualFold(coding, "identity") {
 		return true
 	}
 	star := false
 	for _, part := range strings.Split(acceptEncoding, ",") {
-		tok := strings.TrimSpace(part)
-		q := "1"
-		if i := strings.IndexByte(tok, ';'); i >= 0 {
-			params := tok[i+1:]
-			tok = strings.TrimSpace(tok[:i])
-			if j := strings.Index(strings.ToLower(params), "q="); j >= 0 {
-				q = strings.TrimSpace(params[j+2:])
-			}
+		tok := part
+		accepted := true
+		if i := strings.IndexByte(part, ';'); i >= 0 {
+			tok = part[:i]
+			accepted = qParamAccepts(part[i+1:])
 		}
-		accepted := q != "0" && q != "0.0" && q != "0.00" && q != "0.000"
+		tok = strings.TrimSpace(tok)
 		if strings.EqualFold(tok, coding) {
 			return accepted
 		}
@@ -1716,14 +2011,70 @@ func clientAcceptsEncoding(acceptEncoding, coding string) bool {
 	return star
 }
 
+// qParamAccepts reports whether a member's parameter list (everything after the member's
+// first ';') REFUSES the coding via q=0. Params are split on ';' and each is inspected
+// individually — never a byte-offset found in a case-folded copy and then applied to the
+// ORIGINAL string, which desynchronized under length-changing case folds (U+212A) — so a q
+// param followed by extension params (`gzip;q=0;level=1`) is still honored instead of being
+// misread as `0;level=1` (a fail-open that served a stored coding the client refused). The
+// FIRST q param wins (RFC 9110 §12.4.2 allows only one; everything after it is accept-ext).
+// An unparseable q value fails open (accepted), preserving the historical lenient behavior
+// for garbage like `q=notanumber`.
+func qParamAccepts(params string) bool {
+	for _, p := range strings.Split(params, ";") {
+		p = strings.TrimSpace(p)
+		if len(p) < 2 || (p[0] != 'q' && p[0] != 'Q') || p[1] != '=' {
+			continue
+		}
+		v := strings.TrimSpace(p[2:])
+		if f, ok := parseQValue(v); ok && f == 0 {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+// parseQValue parses v as a plain unsigned decimal qvalue: digits with at most one '.',
+// at least one digit (the RFC 9110 qvalue shape, without the 3-decimal cap so `0.0000`
+// still reads as zero). ok is false for anything else — empty, signs, exponents, hex,
+// Inf/NaN — which the caller treats as fail-open. The shape gate runs BEFORE ParseFloat
+// so Go's lenient ParseFloat extensions (hex floats, "Inf", underscores) cannot diverge
+// from the JS mirror (interpreter.js parseQValue), which enforces the same grammar.
+func parseQValue(v string) (float64, bool) {
+	digits := 0
+	dot := false
+	for i := 0; i < len(v); i++ {
+		switch {
+		case v[i] >= '0' && v[i] <= '9':
+			digits++
+		case v[i] == '.' && !dot:
+			dot = true
+		default:
+			return 0, false
+		}
+	}
+	if digits == 0 {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
 // parseQueryLossless parses a raw URL query into url.Values, splitting ONLY on '&' — the
 // WHATWG/URLSearchParams rule the Cadish Edge uses (edge/runtime/entry.js buildIReq). It is
-// identical to net/url.ParseQuery (same '+'→space, same percent-decoding, same skip on an
-// unescape error) EXCEPT it does not treat ';' as a separator and does not reject a
-// ';'-containing segment: Go's ParseQuery errors on such a segment and url.Query() then
-// silently DROPS it, which made the cache key omit query content the origin still receives
-// (a parameter-cloaking cache-poisoning vector, and a key divergence from the edge). Keeping
-// ';' as a literal value byte makes the key match both the origin's raw view and the edge.
+// identical to net/url.ParseQuery (same '+'→space, same percent-decoding) EXCEPT (a) it does
+// not treat ';' as a separator and does not reject a ';'-containing segment: Go's ParseQuery
+// errors on such a segment and url.Query() then silently DROPS it, which made the cache key
+// omit query content the origin still receives (a parameter-cloaking cache-poisoning vector,
+// and a key divergence from the edge); and (b) on a malformed %XX escape it KEEPS the pair
+// using the RAW undecoded literal rather than dropping it (F2 — ParseQuery drops, but the
+// edge's URLSearchParams keeps the literal and the origin still receives it in RawQuery).
+// Keeping the ';' segment / the malformed literal makes the key match both the origin's raw
+// view and the edge.
 // Returns nil for an empty query so the query-less hot path allocates nothing.
 func parseQueryLossless(raw string) url.Values {
 	if raw == "" {
@@ -1739,87 +2090,37 @@ func parseQueryLossless(raw string) url.Values {
 		k, v, _ := strings.Cut(seg, "=")
 		key, err := url.QueryUnescape(k)
 		if err != nil {
-			continue // mirror ParseQuery: skip a pair whose key fails to unescape
+			// Malformed %XX in the key: KEEP the pair using the RAW (undecoded) literal
+			// instead of dropping it (F2). Dropping made the cache key omit query content
+			// the origin STILL receives (RawQuery is forwarded verbatim) and the edge STILL
+			// keeps (URLSearchParams retains the literal `%zz`) — a parameter-cloaking
+			// cache-poisoning vector and a Go↔edge key split-brain. Keeping the raw literal
+			// is the SAME design intent the ';' handling already states: the literal byte
+			// makes the key match both the origin's raw view and the edge.
+			key = k
 		}
 		val, err := url.QueryUnescape(v)
 		if err != nil {
-			continue // mirror ParseQuery: skip a pair whose value fails to unescape
+			val = v // malformed %XX in the value: keep the raw literal (see the key case above)
 		}
 		m[key] = append(m[key], val)
 	}
 	return m
 }
 
-// normalizePath collapses duplicate slashes and dot-segments in a client path so
-// the path the pipeline MATCHES (deny/ACL, path matchers, the `path` cache_key
-// token) is the SAME path the origin will actually be dialed with. It mirrors the
-// httporigin urlFor cleaning EXACTLY: path.Clean collapses "//"->"/" and resolves
-// "../", and a trailing slash is re-appended when the input had one (HTTP trailing
-// slashes are semantically meaningful and path.Clean strips them).
+// normalizePath canonicalizes a client request path so the path the pipeline MATCHES
+// (deny/ACL, path matchers, the `path` cache_key token) is the SAME path the origin will
+// actually be dialed with. It delegates to pipeline.NormalizePath, the ONE authoritative
+// implementation shared with the conformance harness AND the Cadish Edge worker (whose
+// edge/runtime/interpreter.js newRequest runs the identical normalization) — so a
+// path-ACL decision and cache key are byte-identical across the server and the edge (F10).
 //
 // Without this, a path-anchored deny on "/.env" matches the raw "/.env" but lets
-// "//.env" / "///.env" / "//.git/config" through (matcher sees the raw double
-// slash), while urlFor cleans them back to "/.env" before fetching — serving the
+// "//.env" / "///.env" / "//.git/config" through (matcher sees the raw double slash),
+// while httporigin urlFor cleans them back to "/.env" before fetching — serving the
 // protected file (F9 path-ACL bypass). Matching and dialing must agree.
-//
-// Percent-encoding is unaffected: r.URL.Path is already decoded by net/http, and
-// the query string is untouched, so the by-design "percent-encoded paths key to
-// distinct cache entries" behavior is preserved. The empty-path edge (path.Clean
-// returns ".") is normalized to "/".
 func normalizePath(p string) string {
-	if p == "" {
-		return "/"
-	}
-	// Strip ASCII control bytes (0x00-0x1f, 0x7f) first (Fix #8). Go's HTTP server
-	// does not reject them, but the cache key joins tokens with the unit separator
-	// 0x1f and the variant fingerprint uses NUL, so a control byte in the path would
-	// violate the "no control byte ever appears in a cache key" invariant (and could
-	// be fragile/confusing downstream). Stripping (rather than 400ing) keeps matching
-	// == cache key == dialed path consistent and is the least surprising for the
-	// common accidental-byte case. The fast path below is preserved when the path is
-	// already clean and control-free.
-	if hasControlByte(p) {
-		p = stripControlBytes(p)
-		if p == "" {
-			return "/"
-		}
-	}
-	cleaned := path.Clean(p)
-	if cleaned == p {
-		return p // already canonical: zero allocation on the hot path
-	}
-	// Preserve a meaningful trailing slash (directory vs. file), but never on the
-	// root, which path.Clean already leaves as "/".
-	if len(p) > 1 && p[len(p)-1] == '/' && cleaned != "/" {
-		cleaned += "/"
-	}
-	return cleaned
-}
-
-// isControlByte reports whether c is an ASCII control byte (0x00-0x1f or 0x7f DEL).
-func isControlByte(c byte) bool { return c < 0x20 || c == 0x7f }
-
-// hasControlByte reports whether s contains any ASCII control byte. It is the cheap
-// guard that keeps the normalizePath hot path allocation-free for well-formed paths.
-func hasControlByte(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if isControlByte(s[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-// stripControlBytes returns s with every ASCII control byte removed. Called only when
-// hasControlByte already found one, so the allocation is paid only on a malformed path.
-func stripControlBytes(s string) string {
-	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
-		if c := s[i]; !isControlByte(c) {
-			b = append(b, c)
-		}
-	}
-	return string(b)
+	return pipeline.NormalizePath(p)
 }
 
 // siblingGetKey computes the cache key that a GET to THIS request's URI would
@@ -2469,4 +2770,28 @@ func writeStatus(rec *statusRecorder, code int, msg string) {
 	rec.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	rec.WriteHeader(code)
 	_, _ = io.WriteString(rec, msg)
+}
+
+// applyShortCircuitHeaderOps applies the operator `{ header … }` block ops of a
+// `respond`/`redirect` short-circuit (CAD-3) to the response headers. Values are
+// compile-guaranteed literals (parseShortCircuitHeaderBlock rejects templates and
+// the delivery-phase specials), so this is a plain set/append/remove walk.
+// Location and Content-Length are skipped DEFENSIVELY even though the compiler
+// already rejects them: Location is owned by the redirect TARGET (open-redirect
+// authority guard) and Content-Length by the synthetic body. The edge worker
+// (entry.js applyShortCircuitHeaderOps) mirrors this exactly — keep in lockstep.
+func applyShortCircuitHeaderOps(h http.Header, ops []pipeline.HeaderOp) {
+	for _, op := range ops {
+		if strings.EqualFold(op.Name, "Location") || strings.EqualFold(op.Name, "Content-Length") {
+			continue
+		}
+		switch op.Op {
+		case pipeline.OpSet:
+			h.Set(op.Name, op.Value)
+		case pipeline.OpAppend:
+			h.Add(op.Name, op.Value)
+		case pipeline.OpRemove:
+			h.Del(op.Name)
+		}
+	}
 }

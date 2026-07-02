@@ -79,7 +79,7 @@
       "scope": {
         "inline": [
           {
-            "kind": "header",
+            "kind": "header_regex",
             "name": "X-Purge-Token",
             "redacted": true
           }

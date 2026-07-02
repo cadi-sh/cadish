@@ -36,7 +36,9 @@ func TestAdaptIdioms(t *testing.T) {
 		{
 			name: "regex url → pass path_regex",
 			vcl:  `sub vcl_recv { if (req.url ~ "\.(jpg|png)$") { return(pass); } }`,
-			want: []string{`pass path_regex "\.(jpg|png)$"`},
+			// quote() escapes backslashes (cadishfile-canonical); the lexer reads
+			// `\\` back to a single `\`, so the RE2 meaning is unchanged.
+			want: []string{`pass path_regex "\\.(jpg|png)$"`},
 		},
 		{
 			name: "header presence → pass header",

@@ -19,6 +19,16 @@ jobs:
           go-version: "1.26.4"
           check-latest: true
 
+      # node is REQUIRED here, not optional: the test/conformance Go tests shell out to
+      # node to run the JS edge runtime for the generative Go↔JS parity + SHA-256 drift
+      # guards. GitHub Actions sets CI=true, so those tests HARD-FAIL (not skip) when node
+      # is absent (nodeOrSkip, parity_gen_test.go) — installing it here guarantees the
+      # strongest edge-drift guard actually executes and cannot silently vanish if a
+      # future runner image drops its preinstalled node.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
       - name: gofmt
         run: |
           out=$(gofmt -s -l .)

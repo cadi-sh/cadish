@@ -7,7 +7,6 @@ package ingress
 // ACME issuer to watched hosts. See docs/ingress-controller.md.
 
 import (
-	"crypto/x509"
 	"fmt"
 	"sort"
 	"strings"
@@ -21,19 +20,6 @@ type SecretRef struct {
 	Namespace string
 	Name      string
 	Hosts     []string
-}
-
-// certCoversHost reports whether a parsed leaf certificate's SANs (DNSNames, honoring
-// "*.suffix" wildcards) cover host. It is the per-host coverage check the TLS projection
-// uses to avoid registering a BYO cert for a host the cert does NOT actually certify
-// (F10: a multi-host spec.tls Secret whose cert only covers some of the listed hosts —
-// serving it for the others is a silent SAN mismatch). x509.Certificate.VerifyHostname
-// implements exactly this matching (including single-label wildcards), so we reuse it.
-func certCoversHost(leaf *x509.Certificate, host string) bool {
-	if leaf == nil {
-		return false
-	}
-	return leaf.VerifyHostname(normHost(host)) == nil
 }
 
 // TLSPlan projects every Ingress's spec.tls[] into the cadish TLS model

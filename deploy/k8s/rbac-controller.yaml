@@ -26,14 +26,16 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses", "ingressclasses"]
   verbs: ["get", "list", "watch"]
-# The publish Service: the leader status writer reads its LoadBalancer address to
-# populate Ingress status.loadBalancer (resolvePublishAddress). Without this read the
-# GET is forbidden, the address resolves to "", and status is never written.
-# Least privilege: the controller does a direct GET of the single publish Service
-# (no Service informer/lister), so `get` alone suffices — no list/watch.
+# Services, two uses:
+#   - the Layer-1 resolver's Service informer: EndpointSlices key ports by NAME, so a
+#     multi-port Service referenced by port NUMBER is disambiguated from the Service
+#     spec (CAD-11) — this needs cluster-wide list/watch (the informer watches
+#     cluster-wide; without it the resolver cache never syncs and startup fails);
+#   - the leader status writer GETs the single publish Service's LoadBalancer address
+#     to populate Ingress status.loadBalancer (resolvePublishAddress).
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get"]
+  verbs: ["get", "list", "watch"]
 # Write Ingress status.loadBalancer (leader-only writer).
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses/status"]

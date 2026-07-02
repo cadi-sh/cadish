@@ -5,7 +5,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/list",
+      "cacheKey": "0\u001fexample.com\u001f/list",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -24,7 +24,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": false,
-      "cacheKeyValue": "278ba8d850e1",
+      "cacheKeyValue": "9d9c327758a6",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -36,7 +36,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/list?page=2\u0026utm_source=mailing",
+      "cacheKey": "1\u001fexample.com\u001f/list?page=2\u0026utm_source=mailing",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -55,7 +55,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": false,
-      "cacheKeyValue": "94e109685347",
+      "cacheKeyValue": "95a77cef9a24",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""
@@ -67,7 +67,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/",
+      "cacheKey": "1\u001fexample.com\u001f/",
       "purge": null,
       "reqHeaderOps": []
     },
@@ -86,7 +86,7 @@
       "cacheStatusHeader": "",
       "cacheKeyHeader": "X-Cache-Key",
       "cacheKeyRaw": false,
-      "cacheKeyValue": "a2ce0864f60d",
+      "cacheKeyValue": "d2c4d1e0e341",
       "transforms": [],
       "bodyTransformed": false,
       "transformedBody": ""

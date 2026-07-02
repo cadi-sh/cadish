@@ -105,10 +105,7 @@ func TestCoalesceWinnerPanic_WaiterDoesNotHang(t *testing.T) {
 	// next request is a WAITER, not a second winner).
 	waitFor(t, 5*time.Second, func() bool { return po.calls.Load() >= 1 })
 	waitFor(t, 5*time.Second, func() bool {
-		h.coalesce.mu.Lock()
-		n := len(h.coalesce.calls)
-		h.coalesce.mu.Unlock()
-		return n >= 1
+		return h.coalesce.inFlightLen() >= 1
 	})
 
 	// Waiter on the SAME key, in a goroutine so we can assert it does not hang.
@@ -154,10 +151,7 @@ func TestCoalesceWinnerPanic_WaiterDoesNotHang(t *testing.T) {
 	// The coalesce entry must not leak: after both requests complete, the in-flight
 	// map must be empty (the winner's deferred finish() deleted it).
 	waitFor(t, 5*time.Second, func() bool {
-		h.coalesce.mu.Lock()
-		n := len(h.coalesce.calls)
-		h.coalesce.mu.Unlock()
-		return n == 0
+		return h.coalesce.inFlightLen() == 0
 	})
 }
 

@@ -4,7 +4,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net/http"
-	"sync"
 )
 
 // CertSource resolves the certificate for a TLS handshake. It is the seam that
@@ -30,8 +29,17 @@ type ChallengeHandler interface {
 
 // staticSource serves one or more preloaded keypairs, dispatching by SNI. It
 // satisfies CertSource for ModeStatic sites.
+//
+// CONCURRENCY: a staticSource is BUILD-ONCE / READ-ONLY. Every mutation (addCert /
+// addKeyPair / addKeyPairPEM) happens during construction — buildHostState builds the
+// static set, SetDynamicCerts builds a fresh source — and the finished source is then
+// published behind an atomic pointer (Manager.state / Manager.dynamic). That atomic
+// store establishes happens-before with every handshake that loads the pointer, so the
+// read path (has / lookup / GetCertificate) needs NO lock: it observes a fully-built,
+// never-again-mutated map. Dropping the former RWMutex removes 2 RLocks per static-cert
+// handshake (has + lookup) — the handshake hot path this type sits on. Callers MUST NOT
+// mutate a source after publishing it.
 type staticSource struct {
-	mu    sync.RWMutex
 	certs map[string]*tls.Certificate // host (lowercased) → cert
 	// fallback is returned ONLY when the client sends no SNI at all (an IP client
 	// or a pre-SNI client) — a single-cert deployment still works. A non-empty SNI
@@ -69,10 +77,9 @@ func (s *staticSource) addKeyPairPEM(hosts []string, certPEM, keyPEM []byte) err
 	return nil
 }
 
-// addCert registers an already-parsed certificate for each host.
+// addCert registers an already-parsed certificate for each host. BUILD-TIME ONLY (see
+// the staticSource doc): must not be called after the source is published.
 func (s *staticSource) addCert(hosts []string, cert *tls.Certificate) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.fallback == nil {
 		s.fallback = cert
 	}
@@ -81,20 +88,24 @@ func (s *staticSource) addCert(hosts []string, cert *tls.Certificate) {
 	}
 }
 
-// has reports whether any keypair is registered.
+// has reports whether any keypair is registered. Lock-free read (see the staticSource
+// concurrency note).
 func (s *staticSource) has() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	return s.fallback != nil
 }
 
 // lookup returns the certificate registered for a host (honoring wildcard
-// registrations), or nil when none matches. It does NOT fall back — callers decide
-// whether a no-SNI handshake may use the fallback (see GetCertificate).
+// registrations), or nil when none matches. It normalizes host, then delegates to
+// lookupNormalized. It does NOT fall back — callers decide whether a no-SNI handshake
+// may use the fallback (see GetCertificate).
 func (s *staticSource) lookup(host string) *tls.Certificate {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	host = normalizeHost(host)
+	return s.lookupNormalized(normalizeHost(host))
+}
+
+// lookupNormalized is lookup for a host the caller has ALREADY normalized, so a
+// handshake that normalized the SNI once (getCertificate) does not re-normalize (and
+// re-allocate) it here. Lock-free (see the staticSource concurrency note).
+func (s *staticSource) lookupNormalized(host string) *tls.Certificate {
 	if c, ok := s.certs[host]; ok {
 		return c
 	}
@@ -117,10 +128,7 @@ func (s *staticSource) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certific
 		return c, nil
 	}
 	if hello.ServerName == "" {
-		s.mu.RLock()
-		fb := s.fallback
-		s.mu.RUnlock()
-		if fb != nil {
+		if fb := s.fallback; fb != nil {
 			return fb, nil
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/andybalholm/brotli"
@@ -32,63 +31,18 @@ func negotiateEncoding(enc *pipeline.EncodeDecision, accept string) string {
 	if accept == "" {
 		return "" // no Accept-Encoding ⇒ identity only.
 	}
-	// Build the client's acceptability map: coding token → accepted?
-	// star tracks the `*` wildcard's acceptability when present.
-	accepted := map[string]bool{}
-	starSet := false
-	starOK := false
-	for _, part := range strings.Split(accept, ",") {
-		token, q := parseCoding(part)
-		if token == "" {
-			continue
-		}
-		ok := q > 0
-		if token == "*" {
-			starSet, starOK = true, ok
-			continue
-		}
-		accepted[token] = ok
-	}
-	clientAccepts := func(codec string) bool {
-		if ok, named := accepted[codec]; named {
-			return ok
-		}
-		if starSet {
-			return starOK
-		}
-		return false
-	}
+	// For each configured codec in preference order, test acceptability with a
+	// linear scan of the Accept-Encoding parts — no per-hit map allocation. This
+	// reuses ClientAcceptsEncoding, the canonical acceptability predicate the HIT
+	// serve path already uses to gate a stored coding (and whose JS mirror the edge
+	// runtime shares), so negotiation and gating can never drift. First accepted
+	// codec wins.
 	for _, codec := range enc.Codecs {
-		if clientAccepts(codec) {
+		if ClientAcceptsEncoding(accept, codec) {
 			return codec
 		}
 	}
 	return ""
-}
-
-// parseCoding parses one Accept-Encoding element ("gzip", "br;q=0.5",
-// "identity;q=0") into its lower-cased coding token and its q-weight (default
-// 1.0). A malformed q is treated as the default 1.0 (lenient parsing).
-func parseCoding(part string) (token string, q float64) {
-	part = strings.TrimSpace(part)
-	if part == "" {
-		return "", 0
-	}
-	q = 1.0
-	if i := strings.IndexByte(part, ';'); i >= 0 {
-		params := part[i+1:]
-		token = strings.ToLower(strings.TrimSpace(part[:i]))
-		for _, p := range strings.Split(params, ";") {
-			p = strings.TrimSpace(p)
-			if v, ok := strings.CutPrefix(p, "q="); ok {
-				if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
-					q = f
-				}
-			}
-		}
-		return token, q
-	}
-	return strings.ToLower(part), q
 }
 
 // contentTypeIncluded reports whether the response Content-Type matches the
@@ -192,6 +146,18 @@ func weakenETag(hdr http.Header) {
 // codec stream; it does NOT close the underlying writer.
 type encodeWriter struct {
 	io.WriteCloser
+}
+
+// ReadFrom copies src through the codec using a POOLED 32 KiB buffer. A compressed
+// stream can never splice — every byte must pass through the encoder — but this keeps
+// io.Copy(ew, body) on an encode-active MISS/HIT from allocating a FRESH 32 KiB buffer
+// per response: io.Copy prefers a dst that implements io.ReaderFrom, so defining this
+// routes the copy through pooledCopy instead of io.Copy's own fresh allocation. It
+// writes to the embedded codec WriteCloser (not to e, which would recurse), so the
+// returned count is uncompressed source bytes — the same value io.Copy(ew, body)
+// returned before, keeping the caller's complete-length check unchanged.
+func (e *encodeWriter) ReadFrom(src io.Reader) (int64, error) {
+	return pooledCopy(e.WriteCloser, src)
 }
 
 // ensureVaryForEncode adds "Vary: Accept-Encoding" when an `encode` policy is

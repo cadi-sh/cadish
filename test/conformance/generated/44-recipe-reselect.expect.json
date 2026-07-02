@@ -5,7 +5,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/p\u001fp",
+      "cacheKey": "0\u001fexample.com\u001f/p\u001fp",
       "purge": null,
       "reqHeaderOps": [],
       "derivedStrip": [
@@ -48,7 +48,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/p\u001fp",
+      "cacheKey": "0\u001fexample.com\u001f/p\u001fp",
       "purge": null,
       "reqHeaderOps": [],
       "derivedStrip": [
@@ -91,7 +91,7 @@
       "synthetic": null,
       "redirect": null,
       "upstream": "",
-      "cacheKey": "example.com\u001f/p\u001fcarol",
+      "cacheKey": "1\u001fexample.com\u001f/p\u001fcarol",
       "purge": null,
       "reqHeaderOps": []
     },

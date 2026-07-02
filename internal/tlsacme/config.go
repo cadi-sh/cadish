@@ -89,6 +89,16 @@ type SiteTLS struct {
 	// unchanged, and a normal path still 301s. Parsed from `tls { http_redirect_except
 	// /path … }`. See ADR D89.
 	RedirectExcept []string
+	// DNSProvider names the ACME DNS-01 challenge provider (e.g. "cloudflare"), enabling
+	// issuance of a true `*.example.com` wildcard certificate — the only challenge type a
+	// wildcard order can use. Empty ⇒ no DNS-01 (HTTP-01 / TLS-ALPN-01 only, the default).
+	// Parsed from `tls { acme EMAIL; dns_provider cloudflare {$CF_API_TOKEN} }` (CAD-27).
+	DNSProvider string
+	// DNSProviderToken is the DNS provider's API token. It arrives ALREADY env-expanded
+	// (config load runs SubstituteEnv), so it is sourced from the environment via
+	// `{$CF_API_TOKEN}` and never a literal secret in the Cadishfile. Empty at run time
+	// (unset variable) is rejected fail-closed when the provider is built.
+	DNSProviderToken string
 }
 
 // SiteConfig binds a site's hostnames to its TLS configuration. The hostnames are
@@ -147,6 +157,7 @@ func ParseSiteTLS(d *cadishfile.Directive) (SiteTLS, []error) {
 			addErr(d.Pos, "empty `tls` directive: specify acme/cert/off")
 		}
 		warnNoACMEEmail(&cfg, d.Pos, addErr)
+		warnDNSProvider(&cfg, d.Pos, addErr)
 		return cfg, errs
 	}
 
@@ -183,6 +194,7 @@ func ParseSiteTLS(d *cadishfile.Directive) (SiteTLS, []error) {
 		}
 	}
 	warnNoACMEEmail(&cfg, d.Pos, addErr)
+	warnDNSProvider(&cfg, d.Pos, addErr)
 	return cfg, errs
 }
 
@@ -258,13 +270,35 @@ func applyTLSStatement(cfg *SiteTLS, keyword string, args []cadishfile.Arg, pos 
 			}
 			cfg.RedirectExcept = append(cfg.RedirectExcept, p)
 		}
+	case "dns_provider":
+		// `dns_provider NAME TOKEN` enables the ACME DNS-01 challenge (for wildcard
+		// issuance). It does NOT set a TLS mode — it MODIFIES acme issuance, so it
+		// composes with `acme EMAIL`. The token is normally an env placeholder
+		// (`{$CF_API_TOKEN}`) expanded at load; keep it verbatim here.
+		if len(args) == 0 {
+			addErr(pos, "`dns_provider` needs a provider name (e.g. `dns_provider cloudflare {$CF_API_TOKEN}`)")
+			return
+		}
+		cfg.DNSProvider = strings.ToLower(args[0].Raw)
+		if len(args) >= 2 {
+			cfg.DNSProviderToken = args[1].Raw
+		}
 	case "tls":
 		// Inline `tls <keyword> ...` where keyword is the first arg.
 		if len(args) >= 1 {
 			applyTLSStatement(cfg, args[0].Raw, args[1:], pos, addErr)
 		}
 	default:
-		addErr(pos, "unknown tls option %q (want acme/cert/key/off/hsts/http_redirect_except)", keyword)
+		addErr(pos, "unknown tls option %q (want acme/cert/key/off/hsts/http_redirect_except/dns_provider)", keyword)
+	}
+}
+
+// warnDNSProvider flags a `dns_provider` that cannot take effect: DNS-01 challenges
+// only apply to automatic ACME issuance, so a provider without `acme` is inert. It is
+// a soft semantic warning (like warnNoACMEEmail), surfaced by both check and run.
+func warnDNSProvider(cfg *SiteTLS, pos cadishfile.Pos, addErr func(cadishfile.Pos, string, ...any)) {
+	if cfg.DNSProvider != "" && cfg.Mode != ModeACME {
+		addErr(pos, "`dns_provider %s` has no effect without `acme` — DNS-01 challenges only apply to automatic ACME issuance (use `tls { acme you@example.com; dns_provider %s {$CF_API_TOKEN} }`)", cfg.DNSProvider, cfg.DNSProvider)
 	}
 }
 

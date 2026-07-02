@@ -645,7 +645,7 @@ func TestStickyTokenCarriesCookieName(t *testing.T) {
 // TestProjectEdgeBlock verifies the `edge {}` cache-tier policies (default + per-
 // scope local/distribute/skip) project into EdgeIR.Edge, and — critically — that
 // the deploy identity (account/zone/worker/routes/kv) NEVER ships in the worker IR
-// (it is management-plane metadata read separately via pipeline.EdgeDeployConfig).
+// (it is management-plane metadata read separately via pipeline.ViewDeployConfig).
 func TestProjectEdgeBlock(t *testing.T) {
 	src := `example.com {
     @html   content_type text/html
@@ -1208,7 +1208,7 @@ func TestEnvExposureLongValueStillFlagged(t *testing.T) {
 // form is NOT silently dropped from the edge projection: it cannot be projected as an
 // exact-path edge respond, so it must be recorded as a Delegate so the coverage report
 // counts it and `cadish edge build -strict` fails (the "never silently dropped"
-// contract). Previously EdgeRespondRules skipped it with no Delegate ⇒ -strict exit 0
+// contract). Previously ViewRespondRules skipped it with no Delegate ⇒ -strict exit 0
 // with the rule absent from both the IR and the worker bundle.
 func TestScopedRespondDelegated(t *testing.T) {
 	src := `example.com {

@@ -301,7 +301,8 @@ cadish gateway [-config base.cadish] [flags]
   (build routing + authorize cross-namespace refs);
 - the route/gateway/class `/status` subresources — `update,patch` (the leader-elected status writer);
 - `endpointslices` — `get,list,watch` (Layer-1 `k8s://` resolution);
-- `services` — `get,list,watch` (backendRef resolution);
+- `services` — `get,list,watch` (backendRef resolution; also the Layer-1 resolver's
+  Service informer, which disambiguates a multi-port Service referenced by port number);
 - `secrets` — `get,list,watch` (BYO TLS certs for HTTPS listener `certificateRefs`);
 - `leases` in the controller's namespace — leader election.
 

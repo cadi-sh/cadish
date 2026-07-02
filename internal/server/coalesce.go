@@ -2,6 +2,32 @@ package server
 
 import "sync"
 
+// coalesceShards is how many independent lock domains the fetch coalescer and the
+// background single-flight are split into, mirroring the cache tier's 64-way sharding
+// (internal/cache/shard.go): a MISS took 2 acquisitions of ONE global mutex, so a herd
+// of concurrent misses for DIFFERENT keys fully serialized on it. Sharding by
+// hash(key)%64 spreads register/finish across 64 mutexes so unrelated keys almost never
+// contend, while all operations for a GIVEN key still land on the same shard, so the
+// coalescing semantics are byte-identical.
+const coalesceShards = 64
+
+// coalesceShardIndex maps a cache key to one of coalesceShards shards via the same
+// inline FNV-1a the cache tier uses (no boxed hasher, no []byte(key) copy, so the hot
+// MISS path allocates nothing). Deterministic and stable so every request for a key
+// hits the same shard.
+func coalesceShardIndex(key string) uint32 {
+	const (
+		offset = 2166136261
+		prime  = 16777619
+	)
+	h := uint32(offset)
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= prime
+	}
+	return h % coalesceShards
+}
+
 // fetchCoalescer single-flights the origin fetch for a given cache key so a herd of
 // concurrent requests for the SAME cold object results in ONE origin fetch (the
 // thundering-herd / egress guard) instead of N.
@@ -22,6 +48,13 @@ import "sync"
 // winner's object isn't in cache when a waiter wakes (too big to cache, evicted),
 // the waiter simply falls through to its own fetch — correctness preserved.
 type fetchCoalescer struct {
+	shards [coalesceShards]fetchCoalescerShard
+}
+
+// fetchCoalescerShard is one independent lock domain of the coalescer: a mutex over its
+// own slice of the in-flight-winner map. A key is always routed to the same shard, so
+// the winner/waiter handshake for that key is unaffected by sharding.
+type fetchCoalescerShard struct {
 	mu    sync.Mutex
 	calls map[string]*fetchCall
 }
@@ -36,7 +69,28 @@ type fetchCall struct {
 }
 
 func newFetchCoalescer() *fetchCoalescer {
-	return &fetchCoalescer{calls: make(map[string]*fetchCall)}
+	c := &fetchCoalescer{}
+	for i := range c.shards {
+		c.shards[i].calls = make(map[string]*fetchCall)
+	}
+	return c
+}
+
+// shardFor returns the lock domain owning key.
+func (c *fetchCoalescer) shardFor(key string) *fetchCoalescerShard {
+	return &c.shards[coalesceShardIndex(key)]
+}
+
+// inFlightLen totals the in-flight winner entries across all shards (each read under
+// its own shard lock). Used only by tests to assert entries register and do not leak.
+func (c *fetchCoalescer) inFlightLen() int {
+	n := 0
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+		n += len(c.shards[i].calls)
+		c.shards[i].mu.Unlock()
+	}
+	return n
 }
 
 // enter registers interest in key. When winner is true the caller is the FIRST
@@ -45,13 +99,14 @@ func newFetchCoalescer() *fetchCoalescer {
 // must wait on call.done, then inspect call.succeeded to decide whether to serve
 // from cache (true) or fall through to its own path (false).
 func (c *fetchCoalescer) enter(key string) (call *fetchCall, winner bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.calls[key]; ok {
+	sh := c.shardFor(key)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if existing, ok := sh.calls[key]; ok {
 		return existing, false
 	}
 	call = &fetchCall{done: make(chan struct{})}
-	c.calls[key] = call
+	sh.calls[key] = call
 	return call, true
 }
 
@@ -59,13 +114,14 @@ func (c *fetchCoalescer) enter(key string) (call *fetchCall, winner bool) {
 // records whether the fetch succeeded (so waiters may read from cache), removes the
 // key from the in-flight map, and wakes all waiters by closing done.
 func (c *fetchCoalescer) finish(key string, call *fetchCall, succeeded bool) {
-	c.mu.Lock()
+	sh := c.shardFor(key)
+	sh.mu.Lock()
 	// Only delete if the map still points at THIS call; defensive guard so a stale
 	// finish can't evict a newer winner's entry.
-	if c.calls[key] == call {
-		delete(c.calls, key)
+	if sh.calls[key] == call {
+		delete(sh.calls, key)
 	}
-	c.mu.Unlock()
+	sh.mu.Unlock()
 	call.succeeded = succeeded
 	close(call.done)
 }
@@ -74,28 +130,53 @@ func (c *fetchCoalescer) finish(key string, call *fetchCall, succeeded bool) {
 // in-flight operation per key. begin reports whether the caller acquired the slot
 // (it must call end when done); a caller that did not acquire it should do nothing.
 type singleFlight struct {
+	shards [coalesceShards]singleFlightShard
+}
+
+// singleFlightShard is one independent lock domain of the background single-flight,
+// sharded by key hash exactly like the fetch coalescer so per-key admission is
+// unchanged while different keys stop contending one global mutex.
+type singleFlightShard struct {
 	mu       sync.Mutex
 	inFlight map[string]struct{}
 }
 
 func newSingleFlight() *singleFlight {
-	return &singleFlight{inFlight: make(map[string]struct{})}
+	s := &singleFlight{}
+	for i := range s.shards {
+		s.shards[i].inFlight = make(map[string]struct{})
+	}
+	return s
 }
 
 // begin acquires the slot for key, returning false if one is already in flight.
 func (s *singleFlight) begin(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.inFlight[key]; ok {
+	sh := &s.shards[coalesceShardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if _, ok := sh.inFlight[key]; ok {
 		return false
 	}
-	s.inFlight[key] = struct{}{}
+	sh.inFlight[key] = struct{}{}
 	return true
 }
 
 // end releases the slot for key.
 func (s *singleFlight) end(key string) {
-	s.mu.Lock()
-	delete(s.inFlight, key)
-	s.mu.Unlock()
+	sh := &s.shards[coalesceShardIndex(key)]
+	sh.mu.Lock()
+	delete(sh.inFlight, key)
+	sh.mu.Unlock()
+}
+
+// inFlightLen totals the held slots across all shards (each under its shard lock).
+// Used only by tests to assert a background op registers and does not leak.
+func (s *singleFlight) inFlightLen() int {
+	n := 0
+	for i := range s.shards {
+		s.shards[i].mu.Lock()
+		n += len(s.shards[i].inFlight)
+		s.shards[i].mu.Unlock()
+	}
+	return n
 }

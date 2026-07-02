@@ -82,13 +82,13 @@ func (p *Pipeline) EvalRequest(req *Request) RequestDecision {
 		r := &p.respondRules[i]
 		if r.terms != nil {
 			if respondTermsMatch(ctx, r.terms) {
-				dec.Synthetic = &Synthetic{Status: r.status, Body: r.body}
+				dec.Synthetic = &Synthetic{Status: r.status, Body: r.body, Headers: r.headers}
 				return dec
 			}
 			continue
 		}
 		if req.Path == r.path {
-			dec.Synthetic = &Synthetic{Status: r.status, Body: r.body}
+			dec.Synthetic = &Synthetic{Status: r.status, Body: r.body, Headers: r.headers}
 			return dec
 		}
 	}
@@ -145,7 +145,7 @@ func (p *Pipeline) EvalRequest(req *Request) RequestDecision {
 	// request-phase headers) so the header neutralization masks against the class tokens
 	// THIS request's key actually varies on — the SELECTED recipe, not a union over all
 	// recipes (ISO-1).
-	toks := p.selectKeyTokens(ctx)
+	toks, recipeIdx := p.selectKeyRecipe(ctx)
 	// Capture the SELECTED recipe on the request (Finding 1): this is the authoritative,
 	// singular selection — computed on the PRE-derives_from-strip request — that every
 	// later gate reuses via resolvedKeyTokens, so coverage and Vary are always judged
@@ -173,7 +173,11 @@ func (p *Pipeline) EvalRequest(req *Request) RequestDecision {
 	// the bytes dialed upstream.
 	dec.Rewrite = p.evalRewrite(ctx)
 
-	dec.CacheKey = buildKey(toks, req, p.stickyCookie, ctx)
+	// Discriminate the composed key by the SELECTED recipe's source-order index when the
+	// site is scoped (>1 recipe) so two distinct recipes rendering identical values never
+	// share a keyspace (F1). A single/default/no-cache_key config keeps the byte-identical
+	// key (no discriminator). Mirrors interpreter.js buildKey exactly.
+	dec.CacheKey = discriminateKey(buildKey(toks, req, p.stickyCookie, ctx), recipeIdx, len(p.keyRules) > 1)
 	return dec
 }
 
@@ -255,12 +259,23 @@ func (p *Pipeline) recipeTokensForReq(req *Request) []keyToken {
 // or the site declares none — buildKey then falls back to the built-in default
 // (method host path), so a site with no cache_key behaves exactly as before.
 func (p *Pipeline) selectKeyTokens(ctx *matchContext) []keyToken {
+	toks, _ := p.selectKeyRecipe(ctx)
+	return toks
+}
+
+// selectKeyRecipe is selectKeyTokens plus the SELECTED recipe's SOURCE-ORDER INDEX, which
+// EvalRequest threads into discriminateKey (F1). The index is the position in p.keyRules
+// (matching the edge's ir.key.recipes source order — ViewKeyRecipes projects one recipe per
+// keyRule in order), so Go and JS discriminate on the SAME integer. Returns (nil, -1) when
+// no rule matches or the site declares none; buildKey then uses the built-in default tokens
+// and discriminateKey (with idx -1 / single-recipe) leaves the key undiscriminated.
+func (p *Pipeline) selectKeyRecipe(ctx *matchContext) ([]keyToken, int) {
 	for i := range p.keyRules {
 		if p.keyRules[i].sel.matches(ctx, 0) {
-			return p.keyRules[i].toks
+			return p.keyRules[i].toks, i
 		}
 	}
-	return nil
+	return nil, -1
 }
 
 // HasOnError reports whether the site configures any `respond on_error` rule. The
@@ -1067,36 +1082,62 @@ func (p *Pipeline) varyCovered(value string, keyHeaders map[string]bool) bool {
 // being assembled (so `content_type` matchers resolve against the real response
 // Content-Type); it may be nil. cacheStatus feeds the `header +cache_status`
 // special.
+//
+// It resolves the routed upstream itself. Callers that ALREADY resolved it (the
+// server, from EvalRequest's RequestDecision.Upstream) should call
+// EvalDeliverUpstream to skip the redundant route-matcher re-evaluation (F2).
 func (p *Pipeline) EvalDeliver(req *Request, respHeader http.Header, cacheStatus CacheStatus) DeliverDecision {
+	return p.EvalDeliverUpstream(req, respHeader, cacheStatus, p.resolveUpstream(req))
+}
+
+// EvalDeliverUpstream is EvalDeliver with the routed upstream supplied by the
+// caller. resolveUpstream is a first-match walk over the route rules with its own
+// memo; EvalRequest already ran it (RequestDecision.Upstream), so on the hot serve
+// path re-running it here was pure duplicated work (F2). The supplied upstream is
+// byte-identical to what EvalDeliver would resolve (both call resolveUpstream on
+// the same request), so passing it changes nothing observable.
+func (p *Pipeline) EvalDeliverUpstream(req *Request, respHeader http.Header, cacheStatus CacheStatus, upstream string) DeliverDecision {
 	var stack [memoStack]int8
-	up := p.resolveUpstream(req)
-	ctx := &matchContext{req: req, upstream: up, memo: newMemo(stack[:], p.numMatchers), respHeader: respHeader}
+	ctx := &matchContext{req: req, upstream: upstream, memo: newMemo(stack[:], p.numMatchers), respHeader: respHeader}
 	var dec DeliverDecision
 	// Response-phase headers are applied per-request at delivery (never stored as part of
 	// a shared cache entry), so reflecting an unkeyed class is safe — nil reqMask (no mask).
-	dec.RespHeaderOps = applyHeaderRules(p.respHeaderRules, ctx, req, up, p.numMatchers, cacheStatus, true, p.classifiers, nil)
-	for _, r := range p.respHeaderRules {
-		if !ctx.scopeMatches(r.scope) {
-			continue
-		}
-		for _, op := range r.ops {
-			if op.Op == OpCacheStatus {
-				dec.CacheStatusHeader = op.Name
+	dec.RespHeaderOps = applyHeaderRules(p.respHeaderRules, ctx, req, upstream, p.numMatchers, cacheStatus, true, p.classifiers, nil)
+	// Surface the `+cache_*` deliver targets (status/key/age/ttl_remaining). These are
+	// materialized by the server from state it owns (the RECV key, the freshness index),
+	// not by applyHeaderRules, so they need this second walk — skipped entirely when the
+	// config declares no such directive (hasRespCacheSpecials, F6).
+	if p.hasRespCacheSpecials {
+		for _, r := range p.respHeaderRules {
+			if !ctx.scopeMatches(r.scope) {
+				continue
 			}
-			if op.Op == OpCacheKey {
-				// The cache key is the server-held RECV key, not in this phase's match
-				// context, so surface the target + raw flag for the server's deliver path
-				// to materialize from the key it owns (last matching directive wins, like
-				// CacheStatusHeader).
-				dec.CacheKeyHeader = op.Name
-				dec.CacheKeyRaw = op.Value == "raw"
-			}
-			if op.Op == OpCacheAge {
-				// The object age is derived from the freshness index storedAt timestamp,
-				// not from this phase's match context. Surface the target header name on
-				// the decision so the server and edge worker materialize the integer age
-				// (last matching directive wins, like CacheKeyHeader).
-				dec.CacheAgeHeader = op.Name
+			for _, op := range r.ops {
+				if op.Op == OpCacheStatus {
+					dec.CacheStatusHeader = op.Name
+				}
+				if op.Op == OpCacheKey {
+					// The cache key is the server-held RECV key, not in this phase's match
+					// context, so surface the target + raw flag for the server's deliver path
+					// to materialize from the key it owns (last matching directive wins, like
+					// CacheStatusHeader).
+					dec.CacheKeyHeader = op.Name
+					dec.CacheKeyRaw = op.Value == "raw"
+				}
+				if op.Op == OpCacheAge {
+					// The object age is derived from the freshness index storedAt timestamp,
+					// not from this phase's match context. Surface the target header name on
+					// the decision so the server and edge worker materialize the integer age
+					// (last matching directive wins, like CacheKeyHeader).
+					dec.CacheAgeHeader = op.Name
+				}
+				if op.Op == OpCacheTTLRemaining {
+					// The remaining fresh TTL is derived from the freshness index (storedAt +
+					// assigned TTL), not from this phase's match context. Surface the target
+					// header name on the decision so the server and edge worker materialize the
+					// integer remaining seconds (last matching directive wins, like CacheAgeHeader).
+					dec.CacheTTLRemainingHeader = op.Name
+				}
 			}
 		}
 	}
@@ -1106,24 +1147,22 @@ func (p *Pipeline) EvalDeliver(req *Request, respHeader http.Header, cacheStatus
 			break
 		}
 	}
-	if p.corsRule != nil && ctx.scopeMatches(p.corsRule.scope) {
-		c := p.corsRule.cors
-		dec.CORS = &c
+	if p.corsDecision != nil && ctx.scopeMatches(p.corsRule.scope) {
+		// Share the immutable CORS decision built once at Compile (F4). applyCORS
+		// only READS it, so a shared pointer is safe.
+		dec.CORS = p.corsDecision
 	}
 	for _, tr := range p.transformRules {
 		if ctx.scopeMatches(tr.scope) {
 			dec.Transforms = append(dec.Transforms, tr.repl)
 		}
 	}
-	if p.encodeRule != nil {
-		// Surface the site-wide compression policy. The server negotiates against
-		// the client Accept-Encoding and applies the per-response gating
-		// (Range/HEAD/existing Content-Encoding/Content-Type/min_length).
-		dec.Encode = &EncodeDecision{
-			Codecs:    p.encodeRule.codecs,
-			Types:     p.encodeRule.types,
-			MinLength: p.encodeRule.minLength,
-		}
+	if p.encodeDecision != nil {
+		// Surface the site-wide compression policy — the immutable decision built once
+		// at Compile (F4). The server negotiates against the client Accept-Encoding and
+		// applies the per-response gating (Range/HEAD/existing Content-Encoding/
+		// Content-Type/min_length); it never mutates the decision, so it is shared.
+		dec.Encode = p.encodeDecision
 	}
 	return dec
 }
@@ -1192,6 +1231,13 @@ func applyHeaderRules(rules []headerRule, ctx *matchContext, req *Request, upstr
 				// The object age is derived from the freshness index storedAt timestamp
 				// (not in this phase's match context). It is surfaced on the DeliverDecision
 				// (CacheAgeHeader) and materialized by the server on HIT — not an op.
+				continue
+			}
+			if op.Op == OpCacheTTLRemaining {
+				// The remaining fresh TTL is derived from the freshness index (storedAt +
+				// assigned TTL), not this phase's match context. Surfaced on the
+				// DeliverDecision (CacheTTLRemainingHeader) and materialized by the server on
+				// HIT — not an op.
 				continue
 			}
 			if op.ValueTpl {

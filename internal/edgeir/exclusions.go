@@ -76,12 +76,12 @@ type pathGlob struct {
 // block lists none. These bound where an exclusion route may be created (a carve-out
 // must sit inside, and be more specific than, a worker route).
 func edgeDeployRoutes(p *pipeline.Pipeline) []string {
-	d := p.EdgeDeployConfig()
+	d := p.ViewDeployConfig()
 	if len(d.Routes) > 0 {
 		return append([]string(nil), d.Routes...)
 	}
 	var out []string
-	for _, h := range p.EdgeHosts() {
+	for _, h := range p.ViewHosts() {
 		if h != "" {
 			out = append(out, h+"/*")
 		}
@@ -105,7 +105,7 @@ func edgeDeployRoutes(p *pipeline.Pipeline) []string {
 // path it shadows, reusing the cache-store footprint sources (cacheStorePathGlobs). The
 // pattern is STILL included — the warning is advisory, not a veto.
 func computeExplicitExclusions(p edgeBypassSource, ir EdgeIR, routes []string) (patterns, warnings []string) {
-	raw := p.EdgeBypassPatterns()
+	raw := p.ViewBypassPatterns()
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -191,7 +191,7 @@ func computeExplicitExclusions(p edgeBypassSource, ir EdgeIR, routes []string) (
 // (the operator-declared `bypass` patterns). Narrowed to an interface so the unit tests
 // can drive it without a full pipeline.
 type edgeBypassSource interface {
-	EdgeBypassPatterns() []string
+	ViewBypassPatterns() []string
 }
 
 // globString renders a pathGlob back to its CF-route path form (a trailing '*' for a

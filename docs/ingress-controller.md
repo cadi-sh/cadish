@@ -575,8 +575,8 @@ kubectl auth can-i list secrets --as=system:serviceaccount:cadish:cadish-ingress
 ```
 
 **Fix.** Apply (or re-apply) `deploy/k8s/rbac-controller.yaml` — it grants exactly the
-needed verbs: `get/list/watch` on `endpointslices`, `ingresses`, `ingressclasses`,
-`secrets`, `configmaps`; `get` on `services`; `update/patch` on `ingresses/status`;
+needed verbs: `get/list/watch` on `endpointslices`, `services`, `ingresses`,
+`ingressclasses`, `secrets`, `configmaps`; `update/patch` on `ingresses/status`;
 `create/patch` on `events`; and the leader `leases` Role. A `forbidden` on `secrets`
 after switching to the **scoped** RBAC usually means a TLS Secret lives in a namespace
 not listed in `controller.namespaces` (its per-namespace `Role` was never created).
@@ -637,8 +637,8 @@ This is the subset the prose above relies on; run `cadish ingress -h` for the fu
 ## RBAC & least privilege
 
 The controller's informers watch **cluster-wide** by default and reconcile filters by
-namespace in code, so its **reads** (`endpointslices`, `ingresses`, `ingressclasses`,
-`secrets`, `configmaps`) are granted cluster-wide via a `ClusterRole` — a namespace-scoped
+namespace in code, so its **reads** (`endpointslices`, `services`, `ingresses`,
+`ingressclasses`, `secrets`, `configmaps`) are granted cluster-wide via a `ClusterRole` — a namespace-scoped
 `LIST`/`WATCH` would be denied at the API server and break the informer cache. Its
 **writes**, however, only ever touch the namespaces it serves (`ingresses/status` patches
 on owned Ingresses; `events` in the involved object's namespace).

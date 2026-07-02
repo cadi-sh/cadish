@@ -47,7 +47,13 @@ func (m *hostMatcher) add(pattern string) {
 // exactly one extra label ("a.example.com" yes, "a.b.example.com" no, bare
 // "example.com" no).
 func (m *hostMatcher) matches(host string) bool {
-	host = normalizeHost(host)
+	return m.matchesNormalized(normalizeHost(host))
+}
+
+// matchesNormalized is matches for a host the caller has ALREADY normalized, so a
+// handshake that normalized the SNI once (getCertificate) does not re-normalize (and
+// re-allocate) it here.
+func (m *hostMatcher) matchesNormalized(host string) bool {
 	if host == "" {
 		return false
 	}

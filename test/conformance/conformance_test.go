@@ -44,6 +44,7 @@ import (
 	"github.com/cadi-sh/cadish/internal/cadishfile"
 	"github.com/cadi-sh/cadish/internal/edgeir"
 	"github.com/cadi-sh/cadish/internal/pipeline"
+	"github.com/cadi-sh/cadish/internal/server"
 )
 
 // fixture is one conformance fixture: a Cadishfile and the request cases to run
@@ -76,8 +77,13 @@ type kase struct {
 	// says a stored copy is still servable within the max_stale window (it wins over
 	// on_error). The harness lowers the worker's outage serving decision (stale salvage
 	// vs the on_error synthetic vs bare 502) and asserts Go == JS, incl. precedence.
-	OriginFailed bool `json:"originFailed,omitempty"`
-	Salvageable  bool `json:"salvageable,omitempty"`
+	// SalvageEncoding is the stored copy's Content-Encoding ("" ⇒ identity): a coding the
+	// request's Accept-Encoding does not accept makes the copy NOT servable to THIS client
+	// (CAD-7) — the salvage is skipped and the chain falls through, mirroring the server's
+	// serveFromCache ClientAcceptsEncoding guard on its max_stale path.
+	OriginFailed    bool   `json:"originFailed,omitempty"`
+	Salvageable     bool   `json:"salvageable,omitempty"`
+	SalvageEncoding string `json:"salvageEncoding,omitempty"`
 
 	// OutageStatus, when > 0, models the outage as the origin RETURNING this HTTP status
 	// (e.g. 503 or a 404) rather than a THROWN transport failure (Fix #2). This is the
@@ -87,6 +93,19 @@ type kase struct {
 	// is a thrown failure (status 0, the legacy model). The harness lowers Go and JS over
 	// this and asserts they agree, including which status triggers the chain.
 	OutageStatus int `json:"outageStatus,omitempty"`
+
+	// DebugEmitProbe turns on the +cache_age / +cache_ttl_remaining RUNTIME-EMIT probe
+	// (CAD-34). The configured target header NAME is projected on EVERY delivery
+	// (DeliverDecision.CacheAgeHeader) — but the server/worker only WRITES the value on a
+	// HIT/HIT-STALE serve, and DELIBERATELY OMITS it on the origin-error salvage serve
+	// (delivered as cache-status HIT-STALE-ERROR). No other fixture combines +cache_age with
+	// the salvage path, and the two runtimes omit via DIFFERENT mechanisms (Go: the
+	// HIT-STALE-ERROR status fails the handler.go:1658/1670 guard; JS: entry.js deliverSalvage
+	// withholds opts.storedAt so entry.js:176/186 suppress it), so a change to EITHER could
+	// silently desync. When set, the harness lowers the emit decision (DebugEmit) on both
+	// sides so the golden pins that they agree. omitempty keeps every other fixture's golden
+	// byte-identical.
+	DebugEmitProbe bool `json:"debugEmitProbe,omitempty"`
 }
 
 type reqInput struct {
@@ -177,12 +196,18 @@ type reqDecision struct {
 type synthetic struct {
 	Status int    `json:"status"`
 	Body   string `json:"body"`
+	// Headers is the `{ header … }` block's op list (CAD-3). omitempty so a
+	// block-less respond keeps its pre-block golden byte-identical; the JS side
+	// mirrors via shortCircuitHeaderOps (interpreter.js), proving Go == JS ops.
+	Headers []headerOpOut `json:"headers,omitempty"`
 }
 
 type redirect struct {
 	Status   int    `json:"status"`
 	Location string `json:"location"`
 	NoStore  bool   `json:"noStore,omitempty"`
+	// Headers mirrors synthetic.Headers for the redirect `{ header … }` block (CAD-3).
+	Headers []headerOpOut `json:"headers,omitempty"`
 }
 
 type purge struct {
@@ -235,6 +260,14 @@ type delDecision struct {
 	// the server integration test (cache_age_header_test.go). omitempty so fixtures
 	// without +cache_age keep unchanged goldens.
 	CacheAgeHeader string `json:"cacheAgeHeader,omitempty"`
+	// CacheTTLRemainingHeader mirrors the `header +cache_ttl_remaining` directive: the
+	// configured target header name ("" when no directive). Like CacheAgeHeader the
+	// actual remaining-seconds VALUE is NOT in the golden (computed from storedAt +
+	// assigned TTL at delivery time, time-dependent); the suite asserts Go and JS surface
+	// the SAME configured header name. The exact integer is exercised by the server
+	// integration test (cache_ttl_remaining_header_test.go). omitempty so fixtures
+	// without +cache_ttl_remaining keep unchanged goldens.
+	CacheTTLRemainingHeader string `json:"cacheTtlRemainingHeader,omitempty"`
 
 	// Transforms is the ordered list of `replace` rules whose scope matched this
 	// response (the deliver-phase body-substitution decision, D75). BodyTransformed +
@@ -245,6 +278,23 @@ type delDecision struct {
 	Transforms      []replacementOut `json:"transforms"`
 	BodyTransformed bool             `json:"bodyTransformed"`
 	TransformedBody string           `json:"transformedBody"`
+
+	// DebugEmit is the +cache_age / +cache_ttl_remaining RUNTIME-EMIT decision, lowered only
+	// for a case with debugEmitProbe=true (CAD-34); nil (omitted) otherwise so every other
+	// fixture's golden is unchanged. It records whether the server/worker actually WRITES each
+	// debug header on THIS delivery — true on a HIT/HIT-STALE serve, false on the origin-error
+	// salvage serve (HIT-STALE-ERROR), which pins that Go and JS suppress it in lock-step even
+	// though they do so via different mechanisms.
+	DebugEmit *debugEmitDecision `json:"debugEmit,omitempty"`
+}
+
+// debugEmitDecision is the runtime-neutral +cache_age / +cache_ttl_remaining emit outcome
+// (CAD-34). Each field is true iff the runtime actually WRITES that debug header on this
+// delivery (configured AND the delivered cache-status is HIT or HIT-STALE) — false when the
+// directive is unconfigured or the delivery is a MISS / origin-error salvage (HIT-STALE-ERROR).
+type debugEmitDecision struct {
+	CacheAge          bool `json:"cacheAge"`
+	CacheTTLRemaining bool `json:"cacheTtlRemaining"`
 }
 
 type replacementOut struct {
@@ -280,9 +330,15 @@ func buildRequest(in reqInput) *pipeline.Request {
 		}
 	}
 	return &pipeline.Request{
-		Method:       in.Method,
-		Host:         in.Host,
-		Path:         in.Path,
+		Method: in.Method,
+		Host:   in.Host,
+		// Model the server's pre-pipeline canonicalization (handler.go normalizePath →
+		// pipeline.NormalizePath): the Go server normalizes r.URL.Path BEFORE EvalRequest,
+		// and the edge worker now runs the IDENTICAL normalization in interpreter.js
+		// newRequest. The harness must apply it here too so the Go golden and the JS decision
+		// both key + match on the canonical path — otherwise a raw `//admin/secret` fixture
+		// would compare Go's raw-path decision against JS's normalized one (F10).
+		Path:         pipeline.NormalizePath(in.Path),
 		Query:        q,
 		Header:       h,
 		ClientIP:     in.ClientIP,
@@ -340,10 +396,10 @@ func evalCase(p *pipeline.Pipeline, c kase) decision {
 		DerivedForward: p.SelectedDerivedForwardCookies(req),
 	}
 	if rq.Synthetic != nil {
-		rd.Synthetic = &synthetic{Status: rq.Synthetic.Status, Body: rq.Synthetic.Body}
+		rd.Synthetic = &synthetic{Status: rq.Synthetic.Status, Body: rq.Synthetic.Body, Headers: shortCircuitOps(rq.Synthetic.Headers)}
 	}
 	if rq.Redirect != nil {
-		rd.Redirect = &redirect{Status: rq.Redirect.Status, Location: rq.Redirect.Location, NoStore: rq.Redirect.NoStore}
+		rd.Redirect = &redirect{Status: rq.Redirect.Status, Location: rq.Redirect.Location, NoStore: rq.Redirect.NoStore, Headers: shortCircuitOps(rq.Redirect.Headers)}
 	}
 	if rq.Purge != nil {
 		rd.Purge = &purge{Authorized: rq.Purge.Authorized, Regex: rq.Purge.Regex}
@@ -372,13 +428,14 @@ func evalCase(p *pipeline.Pipeline, c kase) decision {
 
 	dl := p.EvalDeliver(req, origHeader, cacheStatusFromToken(c.CacheStatus))
 	delDec := delDecision{
-		RespHeaderOps:     lowerOps(dl.RespHeaderOps),
-		StripCookies:      dl.StripCookies,
-		CacheStatusHeader: dl.CacheStatusHeader,
-		CacheKeyHeader:    dl.CacheKeyHeader,
-		CacheKeyRaw:       dl.CacheKeyRaw,
-		CacheAgeHeader:    dl.CacheAgeHeader,
-		Transforms:        lowerReplacements(dl.Transforms),
+		RespHeaderOps:           lowerOps(dl.RespHeaderOps),
+		StripCookies:            dl.StripCookies,
+		CacheStatusHeader:       dl.CacheStatusHeader,
+		CacheKeyHeader:          dl.CacheKeyHeader,
+		CacheKeyRaw:             dl.CacheKeyRaw,
+		CacheAgeHeader:          dl.CacheAgeHeader,
+		CacheTTLRemainingHeader: dl.CacheTTLRemainingHeader,
+		Transforms:              lowerReplacements(dl.Transforms),
 	}
 	// `replace` body transform (D75): apply the matched transforms to the case body,
 	// mirroring the server's deliver-phase gating (internal/server/transform.go):
@@ -408,7 +465,27 @@ func evalCase(p *pipeline.Pipeline, c kase) decision {
 	// FIRST matching `respond on_error` synthetic; else the bare returned status (a thrown
 	// transport failure has no status → 502).
 	if c.OriginFailed {
-		dec.Outage = outageRef(p, req, origHeader, c.Salvageable, c.OutageStatus)
+		dec.Outage = outageRef(p, req, origHeader, c.Salvageable, c.SalvageEncoding, c.OutageStatus)
+	}
+	// +cache_age / +cache_ttl_remaining RUNTIME-EMIT probe (CAD-34). Mirror the server's
+	// deliver-phase emit guard (handler.go:1658/1670): the debug header value is WRITTEN only
+	// when the directive is configured AND the DELIVERED cache-status is HIT or HIT-STALE. The
+	// configured NAME (delDec.CacheAge/TTLRemainingHeader) is always projected — this lowers
+	// whether the VALUE is emitted. The origin-error salvage serve (outage kind "stale")
+	// delivers as CacheStatusHitStaleError, which fails the guard, so the headers are OMITTED —
+	// the exact seam the JS worker reaches by withholding storedAt (entry.js deliverSalvage).
+	// The JS conformance harness lowers the same decision via that storedAt mechanism, so the
+	// golden pins Go == JS on the salvage path and would diverge if either side started emitting.
+	if c.DebugEmitProbe {
+		delivered := cacheStatusFromToken(c.CacheStatus)
+		if dec.Outage != nil && dec.Outage.Kind == "stale" {
+			delivered = pipeline.CacheStatusHitStaleError
+		}
+		emit := delivered == pipeline.CacheStatusHit || delivered == pipeline.CacheStatusHitStale
+		dec.Deliver.DebugEmit = &debugEmitDecision{
+			CacheAge:          delDec.CacheAgeHeader != "" && emit,
+			CacheTTLRemaining: delDec.CacheTTLRemainingHeader != "" && emit,
+		}
 	}
 	// Finding-2 SEAM probe: reproduce the derive→strip seam the credential/forward gate runs
 	// on. EvalRequest captured the SELECTED recipe (req.selKey) on the PRE-strip request and
@@ -426,7 +503,7 @@ func evalCase(p *pipeline.Pipeline, c kase) decision {
 }
 
 // maxTransformBodyRef mirrors internal/server/transform.go's maxTransformBody (1 MiB)
-// and pipeline.EdgeTransformMaxBytes: the edge transform size ceiling. Kept here so the
+// and pipeline.TransformMaxBytesView: the edge transform size ceiling. Kept here so the
 // conformance reference applies the SAME cap the projected IR carries to the JS worker.
 const maxTransformBodyRef = 1 << 20
 
@@ -459,15 +536,25 @@ func applyTransformsRef(body string, repls []pipeline.Replacement, hdr http.Head
 
 // outageRef lowers the server's origin-error precedence (handleOriginError) to the
 // neutral outage decision (D76/Fix #2). outageStatus is the status the origin RETURNED
-// (0 ⇒ a thrown transport failure). Precedence, exactly mirroring handleOriginError:
-//  1. serve-stale-within-max_stale (salvageable) — wins on EVERY failure shape.
+// (0 ⇒ a thrown transport failure). salvageEncoding is the stored copy's
+// Content-Encoding ("" ⇒ identity). Precedence, exactly mirroring handleOriginError:
+//  1. serve-stale-within-max_stale (salvageable) — wins on EVERY failure shape, BUT
+//     only when the stored Content-Encoding is acceptable to this client (CAD-7): the
+//     server's max_stale salvage runs through serveFromCache, whose
+//     ClientAcceptsEncoding guard (handler.go) returns false for a coding the
+//     client cannot decode, falling through to the chain below. The edge worker's
+//     peekSalvage applies the same guard.
 //  2. negative cache — ONLY for a returned status that EvalResponse marks cacheable
 //     (a transport failure has no status to negatively cache); store+serve it.
 //  3. the first matching `respond on_error` synthetic.
 //  4. the bare outcome: the returned status (writeStatus(code)) for a returned failure,
 //     or 502 (bareError) for a thrown transport failure.
-func outageRef(p *pipeline.Pipeline, req *pipeline.Request, origHeader http.Header, salvageable bool, outageStatus int) *outageDecision {
-	if salvageable {
+func outageRef(p *pipeline.Pipeline, req *pipeline.Request, origHeader http.Header, salvageable bool, salvageEncoding string, outageStatus int) *outageDecision {
+	// The REAL server guard, not a local copy (the copy drifted once — the q=0-with-
+	// extension-params fail-open lived in three places). Join ALL Accept-Encoding field
+	// lines with ", " (RFC 9110 §5.3) exactly as the server's serveFromCache does and as
+	// the worker's Headers.get returns.
+	if salvageable && server.ClientAcceptsEncoding(strings.Join(req.Header.Values("Accept-Encoding"), ", "), salvageEncoding) {
 		return &outageDecision{Kind: "stale"}
 	}
 	// The status the error chain consults: the returned status, or 502 for a thrown
@@ -513,6 +600,16 @@ func lowerReplacements(repls []pipeline.Replacement) []replacementOut {
 		out = append(out, replacementOut{Old: r.Old, New: r.New})
 	}
 	return out
+}
+
+// shortCircuitOps serializes a respond/redirect `{ header … }` block's ops (CAD-3).
+// nil-in nil-out (unlike lowerOps) so the omitempty `headers` field vanishes for a
+// block-less rule and every pre-block golden stays byte-identical.
+func shortCircuitOps(ops []pipeline.HeaderOp) []headerOpOut {
+	if len(ops) == 0 {
+		return nil
+	}
+	return lowerOps(ops)
 }
 
 func lowerOps(ops []pipeline.HeaderOp) []headerOpOut {

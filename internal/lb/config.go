@@ -146,7 +146,7 @@ type StickySpec struct {
 }
 
 // HealthSpec configures the active health prober:
-// `health METHOD PATH expect CODE… interval D window N threshold T`.
+// `health METHOD PATH expect CODE… [host NAME] interval D window N threshold T`.
 //
 // `expect` accepts one or more acceptances: an exact status (`expect 301`), a
 // list (`expect 200 301`), or a class form (`expect 2xx`, `expect 2xx 3xx`). A
@@ -166,6 +166,13 @@ type HealthSpec struct {
 	Interval      time.Duration // time between probes
 	Window        int           // sliding window size (probes considered)
 	Threshold     int           // successes→up / failures→down within the window
+	// Host is the explicit `health … host <name>` token: the Host header the active
+	// prober sends (CAD-44). "" ⇒ the probe Host is resolved through the per-upstream
+	// defaulting chain (Config.probeHost): a fixed `host_header` value, then — for an
+	// HTTPS probe — `sni`, then the `to` host (the historical default). Set an explicit
+	// host to probe a name-based-vhost origin addressed by IP so the origin does not
+	// answer 421/502 and start the backend DOWN.
+	Host string
 }
 
 // Matches reports whether an HTTP status code counts as a healthy probe under

@@ -19,6 +19,7 @@ certificates. This is the "automatic-HTTPS half" of cadish.
 | `tls { acme EMAIL }` (or `tls acme EMAIL`) | Automatic ACME issuance/renewal. `EMAIL` is the ACME account contact. |
 | `tls { cert FILE key FILE }` | Static keypair from disk (you terminate your own / internal CA). |
 | `tls off` (or `tls { off }`) | Plain HTTP — for deployments behind a TLS-terminating load balancer. |
+| `tls { acme EMAIL; dns_provider cloudflare {$CF_API_TOKEN} }` | ACME with the **DNS-01** challenge — required for a **true `*.example.com` wildcard** certificate. |
 
 Optional hardening knob inside the block:
 
@@ -52,10 +53,11 @@ redirects. Each path must start with `/`.
   reload **adds/removes a TLS hostname live** without a restart — the autocert
   manager and the `:443` listener are never rebuilt (D58). First-time enabling of
   ACME on a server started without it still needs a restart.
-- **Wildcard ACME is on-demand (per-subdomain), and rate-limited.** cadish has no
-  DNS-01 challenge, so a `*.example.com` site does **not** obtain a single wildcard
-  certificate — instead each distinct subdomain that is actually requested gets its
-  **own** certificate issued on demand via HTTP-01 / TLS-ALPN-01. To stop a flood of
+- **Wildcard ACME is on-demand (per-subdomain), and rate-limited *by default*.**
+  Without a `dns_provider` (below), a `*.example.com` site does **not** obtain a single
+  wildcard certificate — instead each distinct subdomain that is actually requested gets
+  its **own** certificate issued on demand via HTTP-01 / TLS-ALPN-01 (HTTP-01/TLS-ALPN-01
+  validate one concrete hostname each, so they can never authorize a wildcard). To stop a flood of
   random `<rand>.example.com` SNI from driving unbounded ACME orders (and exhausting
   the account's order limit, e.g. Let's Encrypt's 300 new orders / 3h — which would
   break real renewals), **genuinely-new** certificate orders are bounded by a token
@@ -94,6 +96,44 @@ redirects. Each path must start with `/`.
     on `:443`.
   - `:443` serves the site over a hardened TLS config; the **TLS-ALPN-01**
     challenge (`acme-tls/1`) is handled inline during the handshake.
+
+## Wildcard certificates (ACME DNS-01) — `dns_provider`
+
+A **true `*.example.com` wildcard** certificate can only be obtained through the ACME
+**DNS-01** challenge (the CA validates a `_acme-challenge` TXT record instead of an
+inbound HTTP/TLS connection — HTTP-01 and TLS-ALPN-01 each validate one *concrete*
+hostname, so neither can authorize a wildcard). Enable it with a `dns_provider`:
+
+```
+example.com, *.example.com {
+    tls {
+        acme you@example.com
+        dns_provider cloudflare {$CF_API_TOKEN}
+    }
+}
+```
+
+- **`dns_provider NAME TOKEN`** selects the DNS provider that presents/removes the
+  `_acme-challenge` TXT record. Supported provider today: **`cloudflare`**.
+- **Token via environment placeholder, never a literal.** `{$CF_API_TOKEN}` is expanded
+  from the process environment at config load; the secret is never written into the
+  Cadishfile. The **Cloudflare API token must have the `Zone:DNS:Edit` permission** for
+  the zone(s) being issued (a scoped token is strongly preferred over a global key).
+- **Fail-closed validation.** An unknown provider, or a missing token (unset variable at
+  run time), is a hard error at `cadish check` and aborts `cadish run` at startup —
+  rather than silently never issuing.
+- **Without a `dns_provider`,** a `*.example.com` ACME site keeps the on-demand,
+  per-subdomain, rate-limited behavior described above (a separate certificate per
+  concrete subdomain) — a valid, supported mode, not a misconfiguration. A DNS provider
+  simply upgrades it to a single wildcard certificate.
+
+> **Status (CAD-27).** The `dns_provider` **config surface**, the **Cloudflare DNS
+> provider** (v4 API, `Zone:DNS:Edit`), and the **`cadish check` validations** ship now.
+> The DNS-01 **issuance/renewal engine** that drives an order through the provider is
+> landing next: the current issuer (`golang.org/x/crypto/acme/autocert`) has no DNS-01
+> support, so a validated `dns_provider` is accepted and the provider seam is in place,
+> but a wildcard site still issues per-subdomain on demand until the engine lands. The
+> HTTP-01 / TLS-ALPN-01 paths are unchanged.
 
 ## TLS hardening (defaults)
 

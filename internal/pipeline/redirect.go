@@ -26,12 +26,20 @@ import (
 // noStore, when true, carries the `no_store` modifier: the server (and edge)
 // attaches Cache-Control: no-store, no-cache, must-revalidate, private to the
 // short-circuit response so no intermediary or browser caches the redirect.
+//
+// headers carries the directive's optional `{ header … }` block (CAD-3): literal
+// operator header ops (set/append/remove) applied to the 3xx response AFTER
+// Location and the no_store Cache-Control, since the redirect short-circuits
+// before the deliver phase (where `header` directives normally run). The block can
+// never touch Location (compile-rejected AND runtime-skipped — the open-redirect
+// authority guard on the TARGET stays authoritative) or Content-Length.
 type redirectRule struct {
 	re      *regexp.Regexp // path-regex selector: matched against the request path; nil when absent
 	sc      *scope         // scope selector: the matcher scope that fires this redirect; nil when absent
 	status  int            // 301/302/303/307/308
 	target  string         // template: {host}/{path}/{query}/{uri} (+ $0..$9 captures when re is set)
 	noStore bool           // true when the directive carried a trailing `no_store` modifier
+	headers []HeaderOp     // literal ops from the `{ header … }` block; nil when absent
 }
 
 // eval returns a *Redirect if the rule fires for the request, or nil. For the
@@ -124,7 +132,7 @@ func (r *redirectRule) eval(c *matchContext, p *Pipeline) *Redirect {
 			return nil
 		}
 	}
-	return &Redirect{Status: r.status, Location: loc, NoStore: r.noStore}
+	return &Redirect{Status: r.status, Location: loc, NoStore: r.noStore, Headers: r.headers}
 }
 
 // redirectAuthorityRest strips a redirect target/Location down to the remainder that BEGINS
@@ -336,12 +344,23 @@ func isRedirectCodeToken(raw string) bool {
 	return err == nil && validRedirectCode(n)
 }
 
+// IsRedirectCodeToken is the exported view of isRedirectCodeToken so the check cost
+// catalog can consume the parser's own scoped-redirect disambiguation instead of
+// maintaining a hand-kept mirror of the 3xx code set (CAD-58: reduce dual-parser drift).
+func IsRedirectCodeToken(raw string) bool { return isRedirectCodeToken(raw) }
+
 // compileRedirect parses a `redirect` directive in one of four forms:
 //
 //	redirect PATH_REGEX CODE TARGET            # regex form (capture groups -> $1..$9)
 //	redirect @scope CODE TARGET                # scoped form (fires when @scope matches)
 //	redirect @scope PATH_REGEX CODE TARGET     # scoped path-regex form (scope AND regex; $1..$9)
 //	redirect CODE map { PFX -> NEWPFX }        # translation-map form (prefix preserved)
+//
+// The three non-map forms accept an optional trailing `{ header … }` block (CAD-3):
+// literal operator header ops attached to the short-circuit 3xx (see
+// parseShortCircuitHeaderBlock). The map form's block IS the translation map, so it
+// takes no header block (map entries are deterministic URL rewrites — nothing
+// personalized to mark no-store).
 //
 // Disambiguation: a leading `@name` arg means a SCOPED form (the @scope is a
 // matcher ref — incl. a classify token matcher `@x classify {tok}==val`); a
@@ -357,11 +376,26 @@ func isRedirectCodeToken(raw string) bool {
 // is no path regex). The map form is sugar for one regex rule per entry that
 // rewrites a leading path prefix while preserving the remainder of the path.
 func compileRedirect(d *cadishfile.Directive, matchers map[string]*matcher) ([]redirectRule, error) {
-	if d.HasBlock || (len(d.Args) >= 2 && d.Args[1].Raw == "map") {
+	// The `map` keyword — not the mere presence of a block — selects the map form:
+	// a block WITHOUT `map` is the `{ header … }` block of a regex/scoped redirect
+	// (CAD-3). A map-shaped block missing the keyword still errors loudly (the
+	// header-block parser rejects its `PFX -> NEWPFX` lines with a `map` hint).
+	if len(d.Args) >= 2 && d.Args[1].Raw == "map" {
 		return compileRedirectMap(d)
 	}
+	hdrs, err := parseShortCircuitHeaderBlock(d, "redirect")
+	if err != nil {
+		return nil, err
+	}
 	if len(d.Args) >= 1 && d.Args[0].Kind == cadishfile.ArgMatcherRef {
-		return compileRedirectScoped(d, matchers)
+		rules, err := compileRedirectScoped(d, matchers)
+		if err != nil {
+			return nil, err
+		}
+		for i := range rules {
+			rules[i].headers = hdrs
+		}
+		return rules, nil
 	}
 	if len(d.Args) < 3 {
 		return nil, &CompileError{Pos: d.Pos, Msg: "redirect needs `PATH_REGEX CODE TARGET` (or `@scope CODE TARGET`, or `CODE map { … }`)"}
@@ -397,7 +431,7 @@ func compileRedirect(d *cadishfile.Directive, matchers map[string]*matcher) ([]r
 	if len(d.Args) > 4 {
 		return nil, &CompileError{Pos: d.Args[4].Pos, Msg: "redirect: unexpected extra argument(s) after TARGET: " + quote(d.Args[4].Raw)}
 	}
-	return []redirectRule{{re: re, status: code, target: target, noStore: noStore}}, nil
+	return []redirectRule{{re: re, status: code, target: target, noStore: noStore, headers: hdrs}}, nil
 }
 
 // compileRedirectScoped parses the two `@scope`-led redirect forms: one or more

@@ -20,7 +20,7 @@ import (
 //	sticky by cookie NAME [else client_ip]        (⇒ Policy sticky)
 //	sticky by client_ip                           (⇒ Policy sticky)
 //	shard_by url|key                              (⇒ Policy shard)
-//	health METHOD PATH expect CODE interval D window N threshold T
+//	health METHOD PATH expect CODE [host NAME] interval D window N threshold T
 //	timeout [connect D] [first_byte D] [between_bytes D]
 //	max_conns N
 //	replicas N                                    (consistent-hash vnodes; tests)
@@ -388,7 +388,9 @@ func parseShardBy(d *cadishfile.Directive) (ShardKey, error) {
 }
 
 // parseHealth parses
-// `health METHOD PATH expect CODE interval D window N threshold T`.
+// `health METHOD PATH expect CODE [host NAME] interval D window N threshold T`.
+// `host` overrides the Host header the active prober sends (CAD-44); its priority
+// in the probe-Host defaulting chain lives in Config.probeHost.
 func parseHealth(d *cadishfile.Directive) (*HealthSpec, error) {
 	if len(d.Args) < 2 {
 		return nil, posErrf(d.Pos, "health: want METHOD PATH expect CODE interval D window N threshold T")
@@ -456,6 +458,15 @@ func parseHealth(d *cadishfile.Directive) (*HealthSpec, error) {
 				return nil, posErrf(val.Pos, "health: threshold wants an integer, got %q", val.Raw)
 			}
 			h.Threshold = n
+		case "host":
+			// The Host header the prober sends (CAD-44). A hostname, not a matcher ref
+			// (`@name`), and not a stray health keyword — the latter guards the common
+			// `host expect 200` typo (a missing value) from silently swallowing `expect`.
+			v := val.Raw
+			if v == "" || strings.HasPrefix(v, "@") || healthKeyword(v) {
+				return nil, posErrf(val.Pos, "health: host wants a hostname (e.g. `host example.com`), got %q", v)
+			}
+			h.Host = v
 		default:
 			return nil, posErrf(kw.Pos, "health: unknown key %q", kw.Raw)
 		}
@@ -480,7 +491,7 @@ func parseHealth(d *cadishfile.Directive) (*HealthSpec, error) {
 // `expect` list knows where to stop).
 func healthKeyword(s string) bool {
 	switch s {
-	case "expect", "interval", "window", "threshold":
+	case "expect", "interval", "window", "threshold", "host":
 		return true
 	}
 	return false

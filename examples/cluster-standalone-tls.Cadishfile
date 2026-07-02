@@ -1,0 +1,52 @@
+# Recipe: Region-local cluster on bare metal with standalone TLS
+#
+# Three cadish nodes in one region form a sharded / cooperative cache: a local
+# MISS first asks the owning peer (LAN RTT << origin) before falling through to
+# origin. cadish terminates TLS itself (Let's Encrypt), so the data plane is a :80
+# HTTP->HTTPS redirect + a :443 TLS listener — NEITHER can carry plain peer reads
+# (a peer dialing :80 is 301'd; one dialing https://IP:443 fails cert-vs-IP). So we
+# open a DEDICATED plain-HTTP peer listener with `cluster { listen … }` and point
+# self/peers at it.
+#
+# Deploy this same file on every node, changing only the `self`/`listen` IP to that
+# node's own peer address. Bind the peer port to the PRIVATE interface and firewall
+# the peer subnet to cadish nodes only (the peer listener has no auth beyond the
+# X-Cadish-Peer marker — see docs/cadishfile-reference.md and SECURITY.md).
+
+cdn.example.com {
+    tls {
+        acme ops@example.com
+    }
+
+    cache {
+        ram 4GiB
+        disk /var/cache/cadish 500GiB
+    }
+
+    upstream backend {
+        to https://origin.example.net
+        health GET /healthz expect 200 interval 5s window 3 threshold 2
+    }
+
+    # Trust AND isolate the peer subnet: the X-Cadish-Peer hop guard and the owner's
+    # client-IP / cache-key derivation both require it, and the peer listener assumes
+    # this subnet is reachable only by cadish nodes.
+    trust_proxy 10.0.0.0/24
+
+    cluster {
+        self   http://10.0.0.11:6081                                    # THIS node (change per node)
+        peers  http://10.0.0.11:6081 http://10.0.0.12:6081 http://10.0.0.13:6081
+        listen 10.0.0.11:6081                                           # dedicated plain-HTTP peer listener (change per node)
+        region gra
+        mode   read_through
+        health GET /.cadish/readyz expect 200 interval 1s window 3 threshold 2
+    }
+
+    # Key on path + query so query-varying responses don't collide, dropping tracking
+    # params that never change the response.
+    cache_key method host path query_strip utm_* gclid fbclid
+
+    cache_ttl default ttl 5m grace 24h
+
+    header +cache_status X-Cache
+}

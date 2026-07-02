@@ -23,7 +23,7 @@ import (
 // This is SERVER-ONLY (design §2.15): the gate never runs at Cadish Edge and the
 // security rules are NEVER projected into the worker IR — they are simply absent
 // there (Cloudflare provides the edge's own security layer). The IR projector
-// (edgeview.go) does not read p.allowRules / p.denyRules, so nothing leaks.
+// (view.go) does not read p.allowRules / p.denyRules, so nothing leaks.
 
 // secAction is the security action a matched gate rule yields.
 type secAction int

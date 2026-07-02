@@ -958,14 +958,32 @@ func toJSInput(c kase) jsInput {
 	}
 }
 
-// runDriver writes the batch to a temp file and runs parity_driver.mjs over it,
-// returning the parsed result. Skips (via t.Skip) when node is unavailable.
-func runDriver(t *testing.T, batch genBatch) driverResult {
+// nodeOrSkip returns the node binary path for the Go↔JS drift guards. When node is
+// absent it SKIPS — UNLESS CI=true, where a missing node is a HARD FAILURE (t.Fatal):
+// the generative parity + SHA-256 guards are the strongest Go↔JS defense, and a CI
+// runner image that silently dropped node must break the build, not quietly disable
+// them (a `t.Skip` in CI would let the strongest edge-drift guard vanish unnoticed —
+// the exact failure mode CAD-54 hardens against). Local Go-only runs still skip.
+func nodeOrSkip(t *testing.T) string {
 	t.Helper()
 	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not on PATH — skipping generative Go==JS parity (the JS half also runs under npm test)")
+	if err == nil {
+		return node
 	}
+	if os.Getenv("CI") == "true" {
+		t.Fatal("node not on PATH but CI=true — the Go↔JS parity/SHA-256 drift guards require node; " +
+			"a CI runner without node silently disables the strongest edge-drift defense. " +
+			"Ensure the job installs node (actions/setup-node) or unset CI to skip locally.")
+	}
+	t.Skip("node not on PATH — skipping generative Go==JS parity (the JS half also runs under npm test)")
+	return ""
+}
+
+// runDriver writes the batch to a temp file and runs parity_driver.mjs over it,
+// returning the parsed result. Skips when node is unavailable (hard-fails under CI).
+func runDriver(t *testing.T, batch genBatch) driverResult {
+	t.Helper()
+	node := nodeOrSkip(t)
 	data, err := json.Marshal(batch)
 	if err != nil {
 		t.Fatalf("marshal batch: %v", err)

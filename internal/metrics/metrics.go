@@ -31,10 +31,14 @@ var latencyBucketsMs = []float64{1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500,
 type Metrics struct {
 	startNanos int64
 
-	requests atomic.Int64
+	// requests/hits/misses are the counters EVERY served request bumps, so they are
+	// striped across cache lines (see counters.go) to avoid false sharing under high
+	// core counts. The rarer cache-status counters (hitsStale/passes/synth/purges)
+	// stay single atomics — cheap and low-contention.
+	requests stripedCounter
 
-	hits      atomic.Int64
-	misses    atomic.Int64
+	hits      stripedCounter
+	misses    stripedCounter
 	hitsStale atomic.Int64
 	passes    atomic.Int64
 	synth     atomic.Int64
@@ -73,18 +77,20 @@ type Metrics struct {
 	// down. Lock-free / nil-safe like every other meter.
 	upgradesActive atomic.Int64
 
-	// latency histogram: one atomic counter per bucket plus an overflow bucket,
-	// and a running sum (nanoseconds) + count for the mean.
-	latBuckets []atomic.Int64 // len == len(latencyBucketsMs)+1
-	latCount   atomic.Int64
-	latSumNs   atomic.Int64
+	// latency histogram: one striped counter per bucket plus an overflow bucket, and
+	// a striped running sum (nanoseconds) + count for the mean. latCount/latSumNs are
+	// bumped on EVERY request (like requests), so they are striped; the buckets are
+	// striped too since a p50-heavy workload otherwise hammers a single bucket's line.
+	latBuckets []stripedCounter // len == len(latencyBucketsMs)+1
+	latCount   stripedCounter
+	latSumNs   stripedCounter
 }
 
 // New builds an empty Metrics with the clock started now.
 func New() *Metrics {
 	return &Metrics{
 		startNanos: time.Now().UnixNano(),
-		latBuckets: make([]atomic.Int64, len(latencyBucketsMs)+1),
+		latBuckets: make([]stripedCounter, len(latencyBucketsMs)+1),
 	}
 }
 
@@ -93,7 +99,7 @@ func (m *Metrics) IncRequest() {
 	if m == nil {
 		return
 	}
-	m.requests.Add(1)
+	m.requests.add(1)
 }
 
 // RecordCacheStatus buckets a request by its final cache-status string
@@ -104,9 +110,9 @@ func (m *Metrics) RecordCacheStatus(status string) {
 	}
 	switch status {
 	case "HIT":
-		m.hits.Add(1)
+		m.hits.add(1)
 	case "MISS":
-		m.misses.Add(1)
+		m.misses.add(1)
 	case "HIT-STALE":
 		m.hitsStale.Add(1)
 	case "PASS":
@@ -209,9 +215,9 @@ func (m *Metrics) RecordLatency(d time.Duration) {
 			break
 		}
 	}
-	m.latBuckets[idx].Add(1)
-	m.latCount.Add(1)
-	m.latSumNs.Add(int64(d))
+	m.latBuckets[idx].add(1)
+	m.latCount.add(1)
+	m.latSumNs.add(int64(d))
 }
 
 // IncUpgrade records one newly-established connection-upgrade tunnel (the 101
@@ -241,9 +247,9 @@ func (m *Metrics) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 	s := Snapshot{
-		Requests:          m.requests.Load(),
-		Hits:              m.hits.Load(),
-		Misses:            m.misses.Load(),
+		Requests:          m.requests.load(),
+		Hits:              m.hits.load(),
+		Misses:            m.misses.load(),
 		HitsStale:         m.hitsStale.Load(),
 		Passes:            m.passes.Load(),
 		Synth:             m.synth.Load(),
@@ -260,14 +266,14 @@ func (m *Metrics) Snapshot() Snapshot {
 		RateLimitMonitor:  m.rlMonitor.Load(),
 		RateLimitPass:     m.rlPass.Load(),
 		UpgradesActive:    m.upgradesActive.Load(),
-		LatencyCount:      m.latCount.Load(),
-		latSumNs:          m.latSumNs.Load(),
+		LatencyCount:      m.latCount.load(),
+		latSumNs:          m.latSumNs.load(),
 		UptimeSeconds:     float64(time.Now().UnixNano()-m.startNanos) / float64(time.Second),
 	}
 	s.LatencyBucketBoundsMs = latencyBucketsMs
 	s.LatencyBuckets = make([]int64, len(m.latBuckets))
 	for i := range m.latBuckets {
-		s.LatencyBuckets[i] = m.latBuckets[i].Load()
+		s.LatencyBuckets[i] = m.latBuckets[i].load()
 	}
 	return s
 }

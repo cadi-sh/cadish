@@ -80,6 +80,15 @@ type freshEntry struct {
 	// AFTER this instant invalidates the entry; a ban issued before it (or an object
 	// stored after the ban) does not — so a re-fetch is immune to an older ban.
 	storedAt time.Time
+	// initialAge is the object's corrected initial age at store time (RFC 9111
+	// §4.2.3): how old the representation already was when cadish fetched it, folding
+	// in an origin `Age:` header (cache-tiering: the origin is itself a cache/CDN) and
+	// the apparent age from its `Date`. Emitted downstream as Age = initialAge +
+	// (now − storedAt) so a downstream shared cache computes the TRUE combined age
+	// (not just cadish's residence time). Zero for an object stored the old way / with
+	// no age signal — the HIT path then behaves exactly as before (Age = residence).
+	// It does NOT feed cadish's own fresh/stale decision (that stays storedAt-based).
+	initialAge time.Duration
 	// expires is when the object stops being fresh (storedAt + TTL).
 	expires time.Time
 	// graceUntil is when the object stops being servable-while-stale
@@ -215,9 +224,22 @@ func (f *freshness) shard(key string) *freshnessShard {
 // observed window accounts for the LONGEST retention (incl. maxStale) so the
 // ban-lurker prune math still bounds correctly.
 func (f *freshness) store(key string, ttl, grace, maxStale time.Duration) {
+	f.storeAged(key, ttl, grace, maxStale, 0)
+}
+
+// storeAged is store with the object's corrected initial age (RFC 9111 §4.2.3)
+// threaded in: initialAge is how old the representation already was when cadish
+// fetched it (an origin `Age:`/`Date:` from a cache-tiering upstream). It is recorded
+// alongside storedAt and folded into the HIT Age header downstream; it does NOT alter
+// the fresh/stale windows. store() passes 0 (no age signal → today's behavior).
+func (f *freshness) storeAged(key string, ttl, grace, maxStale, initialAge time.Duration) {
+	if initialAge < 0 {
+		initialAge = 0
+	}
 	now := f.now()
 	e := freshEntry{
 		storedAt:   now,
+		initialAge: initialAge,
 		expires:    now.Add(ttl),
 		graceUntil: now.Add(ttl + grace),
 	}
@@ -538,6 +560,22 @@ func (f *freshness) storedAt(key string) (time.Time, bool) {
 	return e.storedAt, true
 }
 
+// agedStoredAt returns BOTH the store instant and the object's corrected initial age
+// (RFC 9111 §4.2.3) in a single RLock, for the HIT Age header: Age = initialAge +
+// (now − storedAt). initialAge is 0 for an object stored without an age signal (the
+// old path), so the caller then emits Age = residence exactly as before. Returns
+// (zero, 0, false) when there is no entry or it is a hit-for-miss marker.
+func (f *freshness) agedStoredAt(key string) (time.Time, time.Duration, bool) {
+	sh := f.shard(key)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	e, ok := sh.entries[key]
+	if !ok || !e.hfmUntil.IsZero() {
+		return time.Time{}, 0, false
+	}
+	return e.storedAt, e.initialAge, true
+}
+
 // lifetime returns the FRESH lifetime cadish assigned to key's object (expires −
 // storedAt, i.e. the effective TTL), for synthesizing an operator-authoritative
 // downstream `Cache-Control: max-age` on a HIT (R13). It takes the SHARED RLock and
@@ -558,6 +596,28 @@ func (f *freshness) lifetime(key string) (time.Duration, bool) {
 		return 0, false
 	}
 	d := e.expires.Sub(e.storedAt)
+	if d < 0 {
+		d = 0
+	}
+	return d, true
+}
+
+// remainingTTL returns the REMAINING fresh TTL for key's object at now (expires −
+// now, floored at 0), for the `header +cache_ttl_remaining` debug header (Varnish
+// X-TTL parity). It takes the SHARED RLock and does not mutate, so it adds no
+// contention to the hot HIT path. Returns (0, false) when there is no entry or the
+// entry is a hit-for-miss marker (not a stored object). A stale-in-grace object
+// (now ≥ expires) reports 0 remaining fresh TTL — it is past freshness, being served
+// from grace.
+func (f *freshness) remainingTTL(key string, now time.Time) (time.Duration, bool) {
+	sh := f.shard(key)
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	e, ok := sh.entries[key]
+	if !ok || !e.hfmUntil.IsZero() {
+		return 0, false
+	}
+	d := e.expires.Sub(now)
 	if d < 0 {
 		d = 0
 	}

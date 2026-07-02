@@ -2,8 +2,10 @@ package server
 
 import (
 	"bufio"
+	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -56,6 +58,58 @@ func (s *statusRecorder) Flush() {
 	if fl, ok := s.ResponseWriter.(http.Flusher); ok {
 		fl.Flush()
 	}
+}
+
+// copyBufPool recycles the 32 KiB scratch buffers used by the ReadFrom fallback
+// and the encode writer's ReadFrom — the two serve-path copies that CANNOT resolve
+// to a kernel splice (a non-ReaderFrom destination; a codec that must touch every
+// byte). Borrowing from the pool keeps a streamed response from allocating a fresh
+// 32 KiB buffer per copy the way a bare io.Copy(dst, src) does when neither side
+// implements a fast interface. 32 KiB matches net/http's own internal copy buffer.
+var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }}
+
+// pooledCopy is io.Copy with a pooled scratch buffer instead of a freshly allocated
+// one. io.CopyBuffer still honors a WriterTo src / ReaderFrom dst fast path when one
+// exists (the buffer goes unused then); it only falls back to the buffered loop —
+// and our pooled buffer — when neither side can splice.
+func pooledCopy(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
+// ReadFrom exposes net/http's optimized *response.ReadFrom through the recorder so
+// io.Copy(rec, src) can splice instead of allocating. statusRecorder embeds the
+// http.ResponseWriter *interface*, which hides the concrete *response's ReadFrom the
+// same way it hides Flush/Hijack/WriteTo — so without this delegator EVERY serve-path
+// copy that goes through the recorder loses the fast path:
+//
+//   - Disk HIT: cache.Reader.WriteTo hands the *os.File to rec.ReadFrom, which reaches
+//     net/http's *response.ReadFrom → (*net.TCPConn).ReadFrom → sendfile(2) (a kernel
+//     file→socket splice). Hidden ReadFrom ⇒ os.File.WriteTo's userspace double copy.
+//   - MISS/PASS stream: io.Copy(rec, body) → rec.ReadFrom(body) → *response.ReadFrom,
+//     which uses net/http's OWN pooled 32 KiB buffer. Hidden ReadFrom ⇒ io.Copy
+//     allocates a FRESH 32 KiB buffer per streamed response.
+//
+// It updates bytes/wroteHeader exactly as Write does (a ReadFrom before any explicit
+// WriteHeader implies a 200, mirroring net/http). When the underlying writer is not an
+// io.ReaderFrom (a test double, or a future wrapper), it falls back to a pooled-buffer
+// copy — never a fresh per-call allocation.
+func (s *statusRecorder) ReadFrom(src io.Reader) (int64, error) {
+	if !s.wroteHeader {
+		s.WriteHeader(http.StatusOK)
+	}
+	var (
+		n   int64
+		err error
+	)
+	if rf, ok := s.ResponseWriter.(io.ReaderFrom); ok {
+		n, err = rf.ReadFrom(src)
+	} else {
+		n, err = pooledCopy(s.ResponseWriter, src)
+	}
+	s.bytes += n
+	return n, err
 }
 
 // logRequest records per-request metrics and, when a `cadish logs` consumer is

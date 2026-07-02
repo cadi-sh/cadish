@@ -181,8 +181,10 @@ func Translate(in Inputs) (string, []Reject) {
 // with certificateRefs (BYO Secret termination, reusing the Ingress SetDynamicCerts path +
 // the F10 SAN gate + host-ownership), advanced HTTPRoute matchers (headers / queryParams /
 // method, AND within a match, OR across matches), cross-namespace refs gated by a
-// ReferenceGrant, and weighted multi-backend pools. Exotic HTTPRoute filters are surfaced
-// with an UnsupportedValue reject rather than silently dropped.
+// ReferenceGrant, and weighted multi-backend pools. HTTPRoute filters are NOT implemented
+// (none of them): each is surfaced with an UnsupportedValue reject and the rule still serves
+// its backend WITHOUT the filter applied (fail-open — see CAD-12), rather than silently
+// dropped.
 func TranslateResult(in Inputs) Result {
 	res := Result{
 		AttachedRoutes:           map[string]int{},
@@ -375,8 +377,11 @@ func TranslateResult(in Inputs) Result {
 		for ri := range rt.Spec.Rules {
 			rule := &rt.Spec.Rules[ri]
 
-			// Filters: support RequestHeaderModifier + RequestRedirect cheaply; an exotic
-			// filter is surfaced (UnsupportedValue) rather than silently dropped.
+			// Filters: NOT implemented — none of them. Every filter (RequestHeaderModifier,
+			// RequestRedirect, URLRewrite, RequestMirror, …) is surfaced as an UnsupportedValue
+			// reject and the rule is STILL served WITHOUT the filter applied (fail-open — e.g. a
+			// filter meant to strip an inbound Authorization header does not run). Implementing
+			// the filters + the serve-vs-block policy for a security-relevant filter is CAD-12.
 			filterConds, filterRejects := collectFilterRejects(rt, ri, rule)
 			res.Rejects = append(res.Rejects, filterRejects...)
 			_ = filterConds // (request-header filters fold into directives in a later pass)

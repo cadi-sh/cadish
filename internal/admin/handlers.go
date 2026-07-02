@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 // full path, but the admin API response must not disclose the host directory layout
 // to any token holder — fix for #16).
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	report, err := check.Check(s.cfgPath)
+	report, err := s.cachedCheck()
 	if err != nil {
 		// Strip the absolute directory from the error message (defense-in-depth:
 		// the error string from cadishfile.ParseFile / os.ReadFile includes the
@@ -40,6 +41,50 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, stripReportPaths(report, s.cfgPath))
+}
+
+// cachedCheck returns the check.Check report for the Cadishfile, reusing a cached
+// report while the file is unchanged. Every call re-stats the path (one syscall) and
+// re-runs check.Check ONLY when the file's (mtime, size) changed since the last cached
+// run — so an edited config is picked up on the next request, but a burst of dashboard
+// polls against a steady config re-reads and re-parses the file zero extra times.
+//
+// The report AND any check error are cached together (an unparseable config is a
+// legitimate steady state that must not be re-parsed every poll). The result is cached
+// only when the path could be stat'd: without a stable identity to invalidate on, the
+// safe choice is to recompute every request rather than serve a stale report forever.
+func (s *Server) cachedCheck() (*check.Report, error) {
+	key, ok := s.cfgStat()
+
+	s.cfgCheckMu.Lock()
+	if ok && s.cfgCheckHave && s.cfgCheckKey == key {
+		rep, cerr := s.cfgCheckRep, s.cfgCheckErr
+		s.cfgCheckMu.Unlock()
+		return rep, cerr
+	}
+	s.cfgCheckMu.Unlock()
+
+	report, err := check.Check(s.cfgPath)
+
+	if ok {
+		s.cfgCheckMu.Lock()
+		s.cfgCheckKey = key
+		s.cfgCheckRep = report
+		s.cfgCheckErr = err
+		s.cfgCheckHave = true
+		s.cfgCheckMu.Unlock()
+	}
+	return report, err
+}
+
+// cfgStat reads the Cadishfile's (mtime, size) identity, or (zero, false) when it
+// cannot be stat'd (missing/permission) — in which case the caller does not cache.
+func (s *Server) cfgStat() (cfgStatKey, bool) {
+	fi, err := os.Stat(s.cfgPath)
+	if err != nil {
+		return cfgStatKey{}, false
+	}
+	return cfgStatKey{mtimeNano: fi.ModTime().UnixNano(), size: fi.Size()}, true
 }
 
 // stripReportPaths returns a shallow copy of report with the on-disk directory

@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,65 @@ func sampleRecord() accessRecord {
 		Upstream: "cache:ram",
 		DurMs:    7,
 	}
+}
+
+// TestHubConcurrentPublishSubscribe stresses the copy-on-write fan-out: many
+// publishers hammer publish() lock-free while subscribers attach and detach
+// concurrently. Under -race this proves the snapshot swap never tears a publish
+// iteration, and the count/snapshot stay consistent (every subscriber that survives
+// is counted, and the final drain leaves count 0). A publish must never block.
+func TestHubConcurrentPublishSubscribe(t *testing.T) {
+	h := newAccessHub(true)
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Publishers: fan out continuously, gated on the subscriberCount()==0 fast path
+	// exactly like the serve path.
+	for p := 0; p < 4; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if h.subscriberCount() != 0 {
+						h.publish(sampleRecord())
+					}
+				}
+			}
+		}()
+	}
+
+	// Churners: attach and detach subscribers repeatedly.
+	for c := 0; c < 8; c++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				sub := h.subscribe()
+				// Drain a little so a full channel doesn't wedge the publisher's select
+				// (it won't — publish is non-blocking — but keep the sub live briefly).
+				select {
+				case <-sub.ch:
+				default:
+				}
+				h.unsubscribe(sub)
+			}
+		}()
+	}
+
+	// Let the churn run, then stop publishers.
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if got := h.subscriberCount(); got != 0 {
+		t.Fatalf("after full drain subscriberCount = %d, want 0", got)
+	}
+	// A publish with no subscribers must be a no-op that never panics on the nil snapshot.
+	h.publish(sampleRecord())
 }
 
 // A subscriber receives records published after it attaches.

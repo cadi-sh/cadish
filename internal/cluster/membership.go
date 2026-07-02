@@ -67,11 +67,39 @@ func (m *Membership) Mode() Mode { return m.cfg.Mode }
 // Fallback reports the owner-mode fallback policy.
 func (m *Membership) Fallback() Fallback { return m.cfg.Fallback }
 
+// StorePeerReads reports whether a peer-sourced read-through response (#7) should be
+// TEED into this node's local cache. It is true for the default `peer_store local`
+// (the historical replicate-locally behavior) and false for `peer_store none`
+// (serve-through, keep the object once per region on its owning peer — CAD-52). A nil
+// Membership (non-clustered) reports true so the plain, non-peer store path is
+// unchanged.
+func (m *Membership) StorePeerReads() bool {
+	if m == nil {
+		return true
+	}
+	return m.cfg.PeerStore != PeerStoreNone
+}
+
 // Region reports the cluster region (the hop-header value).
 func (m *Membership) Region() string { return m.cfg.Region }
 
 // Self reports this node's normalized peer URL.
 func (m *Membership) Self() string { return m.self }
+
+// ListenAddr reports the dedicated peer-listener address (`cluster { listen … }`), or
+// "" when none is configured (peers reach this node on the plain data listener). The
+// server opens a plain-HTTP listener on this address, gated to peer traffic only.
+func (m *Membership) ListenAddr() string {
+	if m == nil {
+		return ""
+	}
+	return m.cfg.Listen
+}
+
+// Config returns a copy of the membership's parsed Config, so callers (the server's
+// startup reachability check) can re-run ValidatePeerReachable against the real
+// listener ports without reaching into unexported state.
+func (m *Membership) Config() Config { return m.cfg }
 
 // PeerOrigin returns the read-through origin (#7) to compose BEFORE the real
 // origin in a chain. Never nil.

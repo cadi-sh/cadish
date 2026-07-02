@@ -32,6 +32,31 @@ func TestBucketCapBoundsHighCardinality(t *testing.T) {
 	t.Logf("live buckets after %d distinct keys: %d (ceiling %d)", maxBucketsPerShard*numShards*3, total, ceiling)
 }
 
+// TestBucketCapFrozenClock: under a frozen (or coarse) clock every bucket shares the same
+// lastSeen, so a timestamp-cutoff eviction would make no progress. The per-shard ceiling must
+// still hold — eviction is by count, not by a strictly-older cutoff.
+func TestBucketCapFrozenClock(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	l := NewWithClock(func() time.Time { return now }) // never advanced: all lastSeen tie
+	defer l.Stop()
+	r := Rule{RatePerSec: 1, Burst: 1}
+	for i := 0; i < maxBucketsPerShard*numShards*3; i++ {
+		l.Allow("k"+strconv.Itoa(i), r)
+	}
+	ceiling := maxBucketsPerShard * numShards
+	for s := range l.shards {
+		l.shards[s].mu.Lock()
+		n := len(l.shards[s].buckets)
+		l.shards[s].mu.Unlock()
+		if n > maxBucketsPerShard {
+			t.Fatalf("shard %d has %d buckets, want <= %d (cap not enforced under a frozen clock)", s, n, maxBucketsPerShard)
+		}
+	}
+	if total := l.Len(); total > ceiling {
+		t.Errorf("live buckets = %d, want <= %d under a frozen clock", total, ceiling)
+	}
+}
+
 // TestBucketCapKeepsActiveBucket: an active (frequently-seen) key's throttling state is
 // preserved across a flood of one-shot keys — it is not the eviction victim.
 func TestBucketCapKeepsActiveBucket(t *testing.T) {

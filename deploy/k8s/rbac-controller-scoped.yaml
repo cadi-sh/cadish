@@ -52,12 +52,13 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses", "ingressclasses"]
   verbs: ["get", "list", "watch"]
-# The publish Service (leader status writer reads its LoadBalancer address). Cluster-wide.
-# Least privilege: a direct GET of the single publish Service (no Service informer), so
-# `get` alone suffices — no list/watch.
+# Services: the Layer-1 resolver's Service informer (multi-port Services referenced by
+# port number are disambiguated from the Service spec, CAD-11 — cluster-wide list/watch,
+# required for the informer cache to sync) + the publish-Service GET (leader status
+# writer reads its LoadBalancer address).
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get"]
+  verbs: ["get", "list", "watch"]
 # Write Ingress status.loadBalancer (leader-only writer).
 - apiGroups: ["networking.k8s.io"]
   resources: ["ingresses/status"]

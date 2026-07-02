@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net"
 	"os"
+
+	"github.com/cadi-sh/cadish/internal/safe"
 )
 
 // AccessSocket is a running unix-domain stream server: it accepts local consumer
@@ -75,7 +77,9 @@ func (s *AccessSocket) acceptLoop(ctx context.Context) {
 			// recoverable here, so return.
 			return
 		}
-		go s.serveConn(ctx, conn)
+		// Panic-isolated (F5): a crash streaming one `cadish logs` client must not take the
+		// whole co-located data-plane process down.
+		safe.Go(s.log, "accesssocket.serveConn", func() { s.serveConn(ctx, conn) })
 	}
 }
 

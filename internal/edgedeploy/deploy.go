@@ -354,8 +354,31 @@ type workerRoute struct {
 	Script  string `json:"script"`
 }
 
-// Enable attaches the configured routes to the worker (go-live). It is idempotent:
-// a route whose pattern already points at the worker is left as-is.
+// createdRoute records a worker-route CF returned an id for during THIS Enable run,
+// so a later failure in the same run can roll it back (best-effort delete). pattern is
+// carried for the human-readable cleanup-failure report.
+type createdRoute struct {
+	id      string
+	pattern string
+}
+
+// Enable attaches the configured routes to the worker (go-live). It is idempotent: a
+// route whose pattern already points at the worker (or, for an exclusion, already runs
+// no worker) is left as-is.
+//
+// ORDERING (D105 correctness): the no-script EXCLUSION (carve-out) routes are created
+// FIRST and the worker's `<host>/*` route LAST. The carve-outs are the more-specific
+// patterns that negate the worker on paths it must not run; creating `/*` before them
+// would open a window where the worker is live with the excluded paths routing THROUGH
+// it — a silent behavior regression. Building the carve-outs first means that the moment
+// `/*` goes live, every exclusion is already in place.
+//
+// ATOMICITY: Enable is transactional within a run. If any create fails, the routes THIS
+// run created are rolled back (best-effort delete) before returning, so a partial apply
+// never leaves the worker live over an incomplete carve-out set — and the operation stays
+// re-runnable (each create is idempotent; a re-run resumes from the pre-Enable state). A
+// cleanup that cannot fully complete is surfaced (logged) in the returned error, not
+// swallowed.
 func (c *Client) Enable(ctx context.Context, cfg Config) error {
 	if cfg.Zone == "" || len(cfg.Routes) == 0 {
 		return fmt.Errorf("enable: a zone and at least one route are required")
@@ -378,32 +401,92 @@ func (c *Client) Enable(ctx context.Context, cfg Config) error {
 			haveNoScript[r.Pattern] = true
 		}
 	}
-	for _, pattern := range cfg.Routes {
-		if have[pattern] {
-			continue
-		}
-		bodyJSON, _ := json.Marshal(map[string]string{"pattern": pattern, "script": cfg.WorkerName})
-		if _, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/zones/%s/workers/routes", zoneID), bytes.NewReader(bodyJSON), "application/json"); err != nil {
-			return err
-		}
-	}
-	// Route EXCLUSIONS (D105): after the worker routes, create a no-script route for each
-	// exclusion pattern. A Workers route whose `script` is OMITTED matches the pattern but
-	// runs NO worker — "a route can be specified without being associated with a Worker;
-	// this will act to negate any less specific patterns" (Cloudflare Workers routing
-	// docs) — so CF serves it via the normal proxy (origin direct) and the more-specific
-	// pattern wins over the worker's `<host>/*`. Idempotent: a pattern already present as a
-	// no-script route is left as-is.
+
+	var created []createdRoute // routes created THIS run, for rollback on any later failure
+
+	// Route EXCLUSIONS (D105) FIRST: create a no-script route for each exclusion pattern.
+	// A Workers route whose `script` is OMITTED matches the pattern but runs NO worker —
+	// "a route can be specified without being associated with a Worker; this will act to
+	// negate any less specific patterns" (Cloudflare Workers routing docs) — so CF serves
+	// it via the normal proxy (origin direct) and the more-specific pattern wins over the
+	// worker's `<host>/*`. Idempotent: a pattern already present as a no-script route is
+	// left as-is. These MUST exist before `/*` goes live (see the ORDERING note above).
 	for _, pattern := range cfg.RouteExclusions {
 		if haveNoScript[pattern] {
 			continue
 		}
 		bodyJSON, _ := json.Marshal(map[string]string{"pattern": pattern})
-		if _, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/zones/%s/workers/routes", zoneID), bytes.NewReader(bodyJSON), "application/json"); err != nil {
-			return err
+		res, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/zones/%s/workers/routes", zoneID), bytes.NewReader(bodyJSON), "application/json")
+		if err != nil {
+			// Abort BEFORE any `/*` worker route is created; roll back the carve-outs made
+			// this run so the worker never goes live over a half-applied exclusion set.
+			return enableFailure(fmt.Errorf("enable: creating exclusion route %q: %w", pattern, err),
+				c.rollbackRoutes(ctx, zoneID, created))
 		}
+		created = append(created, createdRoute{id: routeIDOf(res), pattern: pattern})
+	}
+
+	// Worker `<host>/*` routes LAST (go-live): with every carve-out already in place a
+	// successful create is immediately correct. A failure rolls back this run's carve-outs
+	// (and any worker route already created this run) so a re-run starts from a clean state.
+	for _, pattern := range cfg.Routes {
+		if have[pattern] {
+			continue
+		}
+		bodyJSON, _ := json.Marshal(map[string]string{"pattern": pattern, "script": cfg.WorkerName})
+		res, err := c.do(ctx, http.MethodPost, fmt.Sprintf("/zones/%s/workers/routes", zoneID), bytes.NewReader(bodyJSON), "application/json")
+		if err != nil {
+			return enableFailure(fmt.Errorf("enable: creating worker route %q: %w", pattern, err),
+				c.rollbackRoutes(ctx, zoneID, created))
+		}
+		created = append(created, createdRoute{id: routeIDOf(res), pattern: pattern})
 	}
 	return nil
+}
+
+// routeIDOf extracts the route id from a POST /workers/routes result envelope. An empty
+// id (a CF response that omitted it) is handled by rollbackRoutes, which reports the
+// pattern it could not clean rather than deleting an unrelated resource.
+func routeIDOf(res json.RawMessage) string {
+	var nr workerRoute
+	_ = json.Unmarshal(res, &nr)
+	return nr.ID
+}
+
+// rollbackRoutes best-effort deletes the routes created earlier in the SAME Enable run,
+// newest first (so the live `/*` worker route is removed before its carve-outs). It never
+// aborts on a single delete failure — it deletes what it can and returns a non-nil error
+// naming every route it could NOT remove, so the caller can surface (log) the residue.
+// Each delete is idempotent, and a leftover is skipped by the have/haveNoScript check on
+// the next Enable, so a partial rollback never blocks re-running.
+func (c *Client) rollbackRoutes(ctx context.Context, zoneID string, created []createdRoute) error {
+	var stuck []string
+	for i := len(created) - 1; i >= 0; i-- {
+		r := created[i]
+		if r.id == "" {
+			stuck = append(stuck, fmt.Sprintf("%s (no route id returned by Cloudflare)", r.pattern))
+			continue
+		}
+		if _, err := c.do(ctx, http.MethodDelete, fmt.Sprintf("/zones/%s/workers/routes/%s", zoneID, r.id), nil, ""); err != nil {
+			stuck = append(stuck, fmt.Sprintf("%s [%s] (%v)", r.pattern, r.id, err))
+		}
+	}
+	if len(stuck) > 0 {
+		return fmt.Errorf("could not roll back %d route(s) created this run — remove manually: %s",
+			len(stuck), strings.Join(stuck, "; "))
+	}
+	return nil
+}
+
+// enableFailure folds a best-effort-cleanup residue error into the primary failure so the
+// caller (the CLI, which prints the returned error) sees both the go-live failure AND any
+// routes the rollback could not remove. cleanup == nil (a clean rollback) returns primary
+// unchanged.
+func enableFailure(primary, cleanup error) error {
+	if cleanup == nil {
+		return primary
+	}
+	return fmt.Errorf("%w; additionally cleanup was incomplete: %v", primary, cleanup)
 }
 
 // Disable detaches every route pointing at the worker (instant bypass / kill

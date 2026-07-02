@@ -36,6 +36,10 @@ type ProxyProtocolConfig struct {
 //	    trust 10.0.0.0/8 192.0.2.7/32
 //	  }
 //	}
+//
+// GLOBAL-BLOCK CONSUMER: reads the top-level `proxy_protocol` directive from
+// f.Global.Body — keyword MUST be in cadishfile.GlobalBlockDirectives (the allowlist; a
+// config-package guard test enforces it). See CAD-62.
 func proxyProtocolFromFile(f *cadishfile.File) (*ProxyProtocolConfig, error) {
 	if f == nil || f.Global == nil {
 		return nil, nil

@@ -184,6 +184,40 @@ func TestFetch_PeerMissFallsThrough(t *testing.T) {
 	}
 }
 
+// TestFetch_PeerMissDrainsBodyForConnReuse guards the keep-alive fix: a peer's
+// NEGATIVE (404) response body is drained before Close, so net/http can recycle the
+// peer connection instead of tearing it down on every miss. The peer's 404 handler
+// writes a non-empty body (which must be drained); across repeated misses to the
+// same peer the handler must observe a SINGLE connection (one remote address). A
+// bare Close on the unread body would truncate keep-alive and force a fresh dial per
+// miss (N distinct addresses).
+func TestFetch_PeerMissDrainsBodyForConnReuse(t *testing.T) {
+	var mu sync.Mutex
+	addrs := map[string]int{}
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		addrs[r.RemoteAddr]++
+		mu.Unlock()
+		http.NotFound(w, r) // 404 + a non-empty body that must be drained for reuse
+	}))
+	defer peer.Close()
+
+	po := New(peerPool(t, peer.URL), hopHeader, "gra", "")
+	const misses = 5
+	for i := 0; i < misses; i++ {
+		_, err := po.Fetch(context.Background(), &origin.Request{Key: "/missing"})
+		if origin.StatusOf(err) != http.StatusNotFound {
+			t.Fatalf("miss %d: err = %v (StatusOf %d), want a 404 not-found", i, err, origin.StatusOf(err))
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(addrs) != 1 {
+		t.Fatalf("peer saw %d distinct connections across %d misses (%v); want 1 — a peer-miss negative body must be drained so keep-alive is reused, not truncated", len(addrs), misses, addrs)
+	}
+}
+
 func TestFetch_NoEligiblePeer(t *testing.T) {
 	// With a peer pool that resolves to nothing usable, Fetch returns a
 	// connection-class error (StatusOf == 0) so the chain falls through.

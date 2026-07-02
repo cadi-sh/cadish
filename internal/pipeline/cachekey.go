@@ -2,11 +2,75 @@ package pipeline
 
 import (
 	"net/url"
+	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/cadi-sh/cadish/internal/cadishfile"
 )
+
+// NormalizePath canonicalizes a client request path so the path the pipeline MATCHES
+// (deny/ACL, path matchers, the `path` cache_key token) is the SAME path the origin is
+// dialed with, AND so the Cadish Edge worker — which runs the IDENTICAL normalization in
+// its request build (edge/runtime/interpreter.js newRequest) — computes a byte-identical
+// cache key and path-ACL decision (F10). It strips ASCII control bytes (0x00-0x1f, 0x7f)
+// first (Fix #8: no control byte may appear in a cache key, which joins tokens with 0x1f),
+// then applies path.Clean (collapse "//"→"/", resolve "/../" and "/./"), re-appending a
+// meaningful trailing slash (directory vs. file) and mapping the empty path to "/".
+//
+// The Go server (handler.go) and the conformance harness both call this, so the
+// normalization has ONE authoritative home shared with the edge. Percent-encoding is
+// unaffected: the caller passes an already-decoded path (net/http on the server,
+// decodeURIComponent at the edge), and the query string is untouched, so the by-design
+// "percent-encoded paths key to distinct entries" behavior is preserved.
+func NormalizePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if hasControlByte(p) {
+		p = stripControlBytes(p)
+		if p == "" {
+			return "/"
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned == p {
+		return p // already canonical: zero allocation on the hot path
+	}
+	// Preserve a meaningful trailing slash (directory vs. file), but never on the
+	// root, which path.Clean already leaves as "/".
+	if len(p) > 1 && p[len(p)-1] == '/' && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
+// isControlByte reports whether c is an ASCII control byte (0x00-0x1f or 0x7f DEL).
+func isControlByte(c byte) bool { return c < 0x20 || c == 0x7f }
+
+// hasControlByte reports whether s contains any ASCII control byte. It is the cheap
+// guard that keeps the NormalizePath hot path allocation-free for well-formed paths.
+func hasControlByte(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isControlByte(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripControlBytes returns s with every ASCII control byte removed. Called only when
+// hasControlByte already found one, so the allocation is paid only on a malformed path.
+func stripControlBytes(s string) string {
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !isControlByte(c) {
+			b = append(b, c)
+		}
+	}
+	return string(b)
+}
 
 // keyTokenKind enumerates the cache_key token types.
 type keyTokenKind int
@@ -291,6 +355,31 @@ func buildKey(toks []keyToken, req *Request, stickyCookie string, ctx *matchCont
 		writeToken(&b, t, req, stickyCookie, ctx)
 	}
 	return b.String()
+}
+
+// discriminateKey prefixes the SELECTED cache_key recipe's SOURCE-ORDER INDEX to a
+// composed key so two DIFFERENT scoped recipes that happen to render identical token
+// values occupy DISTINCT keyspaces (F1). Without it, `cache_key @a host path` and
+// `cache_key @b host path` render byte-identically for a request matching both an @a and
+// an @b shape — one keyspace, cross-scope serve/poisoning.
+//
+// The discriminator is applied ONLY when the site is SCOPED (multiRecipe: >1 recipe).
+// validateKeyRules forces a catch-all whenever any scope exists, so a scoped config always
+// has ≥2 recipes and a lone/default/no-cache_key config stays 0-or-1 recipe → NO
+// discriminator → byte-identical key for the common case (no upgrade cache-cold for it).
+//
+// Two invariants kept byte-identical with the edge (interpreter.js buildKey):
+//   - EMPTY RENDER: a recipe can render to "" (e.g. `cache_key @x query` on a query-less
+//     request). raw=="" is the no-key sentinel (header omitted, not cached under a key); the
+//     discriminator MUST preserve it, so an empty render is returned unchanged.
+//   - INDEX not content: even byte-identical recipes keep their own index (they fragment into
+//     two safe keys, never leak). The integer is rendered base-10 (strconv.Itoa), matching JS
+//     String(idx), and joined with the existing 0x1f separator.
+func discriminateKey(raw string, recipeIdx int, multiRecipe bool) string {
+	if raw == "" || !multiRecipe || recipeIdx < 0 {
+		return raw
+	}
+	return strconv.Itoa(recipeIdx) + keyTokenSep + raw
 }
 
 // keyTokenSepByte is the keyTokenSep delimiter as a byte, for the in-value scan below.

@@ -81,6 +81,12 @@ type respondRule struct {
 	terms  []secTerm
 	status int
 	body   string
+	// headers carries the directive's optional `{ header … }` block (CAD-3): literal
+	// operator header ops (set/append/remove) applied to the synthetic response —
+	// which short-circuits BEFORE the deliver phase, so the site's `header`
+	// directives never run on it. Applied after the base Content-Type/Content-Length
+	// (so an op may override the Content-Type); Content-Length is protected.
+	headers []HeaderOp
 }
 
 // onErrorRule is one compiled `respond on_error [@scope] STATUS BODY` directive: an
@@ -275,6 +281,15 @@ type Pipeline struct {
 	// view (Request.PoolHealthy) from config.Pools() before EvalRequest; when false the
 	// fast path pays nothing. Computed once at the end of Compile; read by NeedsPoolHealth.
 	needsPoolHealth bool
+	// usesIPMatcher is true iff the site references an `ip` matcher ANYWHERE — including
+	// a NON-security scope (respond/redirect/header/handle/route/cache_key, an `all`
+	// composite, or a classify `when` row). The `ip` matcher tests the resolved real
+	// client IP (Request.RealClientIP), which the server resolves only when a security
+	// gate runs; without this flag an `ip` matcher used outside the gate would read a
+	// zero Addr and silently evaluate false (fail-open — a banned IP served). When true
+	// the server resolves the real client IP even absent an allow/deny/rate_limit rule.
+	// Computed once at the end of Compile; read by UsesIPMatcher.
+	usesIPMatcher bool
 
 	respondRules  []respondRule
 	onErrorRules  []onErrorRule
@@ -367,6 +382,20 @@ type Pipeline struct {
 	transformRules  []transformRule
 	encodeRule      *encodeRule
 
+	// corsDecision and encodeDecision are the IMMUTABLE deliver-phase decision
+	// structs, built ONCE at Compile from corsRule/encodeRule and SHARED (by
+	// pointer) on every DeliverDecision instead of allocating a fresh copy per HIT
+	// (they are read-only downstream — applyCORS and the encode layer never mutate
+	// them). nil when the corresponding directive is absent. (F4)
+	corsDecision   *CORSDecision
+	encodeDecision *EncodeDecision
+	// hasRespCacheSpecials is true iff some respHeaderRule carries a `+cache_*`
+	// target op (cache_status / cache_key / cache_age / cache_ttl_remaining). When
+	// false (the common case) EvalDeliver skips the second walk over respHeaderRules
+	// that surfaces those targets — the first pass (applyHeaderRules) already emitted
+	// every concrete op. Computed once at Compile. (F6)
+	hasRespCacheSpecials bool
+
 	// edge is the parsed `edge { … }` block: Cloudflare deploy identity (consumed by
 	// the management plane, `cadish edge deploy`) + edge cache-tier policies
 	// (projected into the worker IR). nil when the site declares no edge block.
@@ -414,7 +443,7 @@ func (p *Pipeline) UsesDeviceToken() bool {
 // {device} token is reflected in a DELIVER-phase surface: a RESPONSE header value
 // (applied per-request at delivery, so safe to vary an unkeyed object) or a redirect
 // target (a short-circuit). The server gates its UA pre-pass (handler.go) and the edge
-// projector gates shipping the device classifier (edgeview.go) on THIS predicate, so a
+// projector gates shipping the device classifier (view.go) on THIS predicate, so a
 // `header X-Device {device}` placed AFTER cache_key resolves instead of silently
 // expanding to "".
 //
@@ -508,6 +537,20 @@ func (p *Pipeline) NeedsPoolHealth() bool {
 	return p.needsPoolHealth
 }
 
+// UsesIPMatcher reports whether the site references an `ip` matcher anywhere —
+// crucially INCLUDING scopes OUTSIDE the security gate (a `respond @banned 403`,
+// a redirect/header/handle/route/cache_key scope, an `all` composite, or a
+// classify `when` row). The `ip` matcher tests Request.RealClientIP, which the
+// server otherwise resolves ONLY when a security gate is present (UsesSecurityGate).
+// A site with an `ip` matcher but no allow/deny/rate_limit rule must therefore
+// still resolve the real client IP, or the matcher reads a zero Addr and silently
+// evaluates false (fail-open — the banned IP is served). The server widens its
+// IP-resolution gate to UsesSecurityGate() || UsesIPMatcher(). Computed once at
+// Compile (computeUsesIPMatcher), so the common no-ip path pays nothing per request.
+func (p *Pipeline) UsesIPMatcher() bool {
+	return p.usesIPMatcher
+}
+
 // IgnoreClientRevalidation reports whether the site set `client_cache_control ignore`:
 // when true, the server does NOT honor a request `Cache-Control: no-cache` / `max-age=0`
 // (or `Pragma: no-cache`) and serves the fresh/stale entry as normal, instead of forcing
@@ -521,21 +564,6 @@ func (p *Pipeline) IgnoreClientRevalidation() bool {
 // isGeoKeyToken reports whether a key-token kind reads a server-resolved geo field.
 func isGeoKeyToken(k keyTokenKind) bool {
 	return k == tokGeo || k == tokGeoContinent || k == tokGeoRegion
-}
-
-// globalOnlyDirectives are the options parsed EXCLUSIVELY from the leading global-options
-// block ({ … } at the top of the file) by the config layer's *FromFile constructors
-// (serverConfigFromFile, adminFromFile, accessLogOffFromFile, strictHostFromFile,
-// securityFromFile, proxyProtocolFromFile). They have no per-site meaning, so a copy
-// written inside a SITE body is never read at runtime — silently ignored. Compile rejects
-// them in a site body (Finding 2) so the check≡run invariant holds; see registry.go.
-var globalOnlyDirectives = map[string]bool{
-	"server":         true,
-	"admin":          true,
-	"access_log":     true,
-	"strict_host":    true,
-	"security":       true,
-	"proxy_protocol": true,
 }
 
 // knownDirectives is the set of directive keywords Compile recognizes. Unknown
@@ -707,6 +735,13 @@ func Compile(site *cadishfile.Site) (*Pipeline, error) {
 			// `respond PATH STATUS BODY` is the RECV short-circuit. Disambiguate on the
 			// first token.
 			if len(d.Args) >= 1 && d.Args[0].Raw == "on_error" {
+				if d.HasBlock {
+					// Loud, not silent: the `{ header … }` block (CAD-3) exists only on
+					// the RECV short-circuit forms; the origin-error synthetic keeps its
+					// `content_type T` knob. Ignoring the block here would silently drop
+					// operator intent (the recurring "silent degradation" pattern).
+					return nil, &CompileError{Pos: d.Pos, Msg: "respond on_error does not take a `{ header … }` block (use `content_type T` for the synthetic's Content-Type)"}
+				}
 				r, err := compileOnError(d, p.matchers)
 				if err != nil {
 					return nil, err
@@ -934,7 +969,12 @@ func Compile(site *cadishfile.Site) (*Pipeline, error) {
 				p.reqHeaderRules = append(p.reqHeaderRules, rule)
 			}
 		default:
-			if globalOnlyDirectives[d.Name] {
+			// The global-only directive set is the single-sourced allowlist in
+			// cadishfile.GlobalBlockDirectives (the same set the config layer's *FromFile
+			// constructors consume from the leading options block, and that `cadish check` /
+			// `cadish run` warn on when misused). Deriving the site-body rejection from it
+			// means the two can never drift.
+			if cadishfile.IsGlobalBlockDirective(d.Name) {
 				// Finding 2: a global-only block written inside a SITE body is parsed ONLY
 				// from the leading global-options block by the config layer's *FromFile
 				// constructors — never from the site — so it would be SILENTLY ignored at
@@ -972,8 +1012,10 @@ func Compile(site *cadishfile.Site) (*Pipeline, error) {
 	p.indexMatchers()
 	p.usesGeo = p.computeUsesGeo()
 	p.needsPoolHealth = p.computeNeedsPoolHealth()
+	p.usesIPMatcher = p.computeUsesIPMatcher()
 	p.keyCanCoverCred = p.computeKeyCanCoverCred()
 	p.derivedSurviveCookies = p.computeDerivedSurviveCookies()
+	p.buildDeliverDecisions()
 	if err := p.checkDerivedCookieModeConflict(); err != nil {
 		return nil, err
 	}
@@ -981,6 +1023,34 @@ func Compile(site *cadishfile.Site) (*Pipeline, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+// buildDeliverDecisions precomputes the immutable deliver-phase decision structs
+// (CORS + encode) so EvalDeliver shares them by pointer instead of allocating a
+// fresh copy per HIT (F4), and computes hasRespCacheSpecials so EvalDeliver can
+// skip its second respHeaderRules walk when no `+cache_*` target op exists (F6).
+// Called once at the end of Compile.
+func (p *Pipeline) buildDeliverDecisions() {
+	if p.corsRule != nil {
+		c := p.corsRule.cors
+		p.corsDecision = &c
+	}
+	if p.encodeRule != nil {
+		p.encodeDecision = &EncodeDecision{
+			Codecs:    p.encodeRule.codecs,
+			Types:     p.encodeRule.types,
+			MinLength: p.encodeRule.minLength,
+		}
+	}
+	for i := range p.respHeaderRules {
+		for _, op := range p.respHeaderRules[i].ops {
+			switch op.Op {
+			case OpCacheStatus, OpCacheKey, OpCacheAge, OpCacheTTLRemaining:
+				p.hasRespCacheSpecials = true
+				return
+			}
+		}
+	}
 }
 
 // checkCredentialedStripCookiesConflict (Guard A, D101) rejects a `strip_cookies` scope that
@@ -1424,6 +1494,78 @@ func (p *Pipeline) computeNeedsPoolHealth() bool {
 	return found
 }
 
+// matcherTreeHasIP reports whether m is an `ip` matcher or (for an `all` composite)
+// references one transitively through its sub-terms. The recursion matters for the
+// fail-open fix: an `ip` matcher reachable only inside an `all` still needs the real
+// client IP resolved. Nesting of `all` is not supported (sub-refs are plain matchers),
+// so one level of sub-term descent suffices; the nil/`all` guards keep it total.
+func matcherTreeHasIP(m *matcher) bool {
+	if m == nil {
+		return false
+	}
+	if m.kind == kindIP {
+		return true
+	}
+	if m.kind == kindAll {
+		for _, t := range m.subTerms {
+			if matcherTreeHasIP(t.m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// computeUsesIPMatcher reports whether any `ip` matcher is referenced anywhere — a
+// named matcher, an inline directive scope, a security/scoped-respond term, an `all`
+// composite sub-term, or a classify `when` row. ANY occurrence means the server must
+// resolve Request.RealClientIP for this site (even with no allow/deny/rate_limit rule),
+// or an `ip` matcher used outside the security gate silently fails open. Mirrors
+// computeNeedsPoolHealth's full walk so an inline / terminal-respond / composite use is
+// not missed.
+func (p *Pipeline) computeUsesIPMatcher() bool {
+	for _, m := range p.matchers {
+		if matcherTreeHasIP(m) {
+			return true
+		}
+	}
+	found := false
+	p.forEachScope(func(s *scope) {
+		for _, m := range s.matchers {
+			if matcherTreeHasIP(m) {
+				found = true
+			}
+		}
+	})
+	p.forEachSecRule(func(r *secRule) {
+		for _, t := range r.terms {
+			if matcherTreeHasIP(t.m) {
+				found = true
+			}
+		}
+	})
+	// Scoped `respond @scope` rules carry their matchers as conjunction terms (not
+	// scopes) — a `respond @banned 403` where @banned is an ip matcher is reachable
+	// only here, and is the canonical fail-open repro.
+	for i := range p.respondRules {
+		for _, t := range p.respondRules[i].terms {
+			if matcherTreeHasIP(t.m) {
+				found = true
+			}
+		}
+	}
+	for _, cl := range p.classifiers {
+		for _, row := range cl.rows {
+			for _, m := range row.conj {
+				if matcherTreeHasIP(m) {
+					found = true
+				}
+			}
+		}
+	}
+	return found
+}
+
 // validateUpstreamHealthy cross-checks every `upstream_healthy NAME…` pool argument
 // against the set of DECLARED upstream/cluster names (Finding I1). Mirrors the FULL
 // matcher walk of computeNeedsPoolHealth so an undeclared name is caught wherever the
@@ -1805,22 +1947,51 @@ func parseScopeAll(args []cadishfile.Arg, matchers map[string]*matcher, pos cadi
 	return nil, &CompileError{Pos: pos, Msg: "expected @matcher or inline matcher, got " + quote(args[0].Raw)}
 }
 
+// validRespondStatus reports whether code is a status a respond/on_error synthetic may
+// carry. It must stay within the range net/http.WriteHeader accepts: a code outside
+// [100, 599] makes WriteHeader panic, which the request guard recovers into a silent,
+// wrong 200 (the very bug this bound closes). 100–599 inclusive is the standard valid
+// HTTP status range — mirrors validRedirectCode's compile-time rejection for redirect.
+func validRespondStatus(code int) bool { return code >= 100 && code <= 599 }
+
+// respondStatusRangeMsg is the shared out-of-range diagnostic for respond/on_error, so
+// all three compile sites report identically. what is the directive name ("respond" or
+// "respond on_error").
+func respondStatusRangeMsg(what string, code int) string {
+	return what + " status must be in the range 100–599, got " + strconv.Itoa(code)
+}
+
 func compileRespond(d *cadishfile.Directive, matchers map[string]*matcher) (respondRule, error) {
 	if len(d.Args) < 2 {
 		return respondRule{}, &CompileError{Pos: d.Pos, Msg: "respond needs PATH and CODE"}
+	}
+	// Optional `{ header … }` block (CAD-3): operator header ops attached to the
+	// synthetic (both forms) — the respond short-circuits before the deliver phase,
+	// so deliver-phase `header` directives never touch it.
+	hdrs, err := parseShortCircuitHeaderBlock(d, "respond")
+	if err != nil {
+		return respondRule{}, err
 	}
 	// Scoped form: `respond @scope… STATUS [BODY]`, where @scope is a conjunction of
 	// (optionally `!`-negated) matcher refs — the same grammar the security gate uses.
 	// The ingress translator emits this as a terminal no-match handler. The exact-path
 	// form (`respond PATH STATUS BODY`) keeps its first-arg-is-a-literal-path shape.
 	if isSecRefArg(d.Args[0]) {
-		return compileScopedRespond(d, matchers)
+		r, err := compileScopedRespond(d, matchers)
+		if err != nil {
+			return respondRule{}, err
+		}
+		r.headers = hdrs
+		return r, nil
 	}
 	code, err := strconv.Atoi(d.Args[1].Raw)
 	if err != nil {
 		return respondRule{}, &CompileError{Pos: d.Args[1].Pos, Msg: "respond status must be a number, got " + quote(d.Args[1].Raw)}
 	}
-	r := respondRule{path: d.Args[0].Raw, status: code}
+	if !validRespondStatus(code) {
+		return respondRule{}, &CompileError{Pos: d.Args[1].Pos, Msg: respondStatusRangeMsg("respond", code)}
+	}
+	r := respondRule{path: d.Args[0].Raw, status: code, headers: hdrs}
 	if len(d.Args) >= 3 {
 		r.body = d.Args[2].Raw
 	}
@@ -1855,6 +2026,9 @@ func compileScopedRespond(d *cadishfile.Directive, matchers map[string]*matcher)
 	code, err := strconv.Atoi(d.Args[i].Raw)
 	if err != nil {
 		return respondRule{}, &CompileError{Pos: d.Args[i].Pos, Msg: "respond status must be a number, got " + quote(d.Args[i].Raw)}
+	}
+	if !validRespondStatus(code) {
+		return respondRule{}, &CompileError{Pos: d.Args[i].Pos, Msg: respondStatusRangeMsg("respond", code)}
 	}
 	r := respondRule{terms: terms, status: code}
 	if i+1 < len(d.Args) {
@@ -1897,6 +2071,9 @@ func compileOnError(d *cadishfile.Directive, matchers map[string]*matcher) (onEr
 	code, err := strconv.Atoi(rest[0].Raw)
 	if err != nil {
 		return onErrorRule{}, &CompileError{Pos: rest[0].Pos, Msg: "respond on_error status must be a number, got " + quote(rest[0].Raw)}
+	}
+	if !validRespondStatus(code) {
+		return onErrorRule{}, &CompileError{Pos: rest[0].Pos, Msg: respondStatusRangeMsg("respond on_error", code)}
 	}
 	return onErrorRule{scope: scope, status: code, body: []byte(rest[1].Raw), contentType: contentType}, nil
 }

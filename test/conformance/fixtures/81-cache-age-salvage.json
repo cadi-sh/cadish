@@ -1,0 +1,20 @@
+{
+  "name": "81-cache-age-salvage",
+  "cadishfile": "salvage.example.com {\n    @all path /*\n    respond on_error @all 503 \"maintenance\" content_type \"text/plain; charset=utf-8\"\n    cache_key host path\n    cache_ttl default ttl 1m grace 5m max_stale 24h\n    header +cache_status X-Cache\n    header +cache_age X-Age\n    header +cache_ttl_remaining X-TTL\n}",
+  "cases": [
+    {
+      "request": { "method": "GET", "host": "salvage.example.com", "path": "/a" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "HIT",
+      "debugEmitProbe": true
+    },
+    {
+      "request": { "method": "GET", "host": "salvage.example.com", "path": "/a" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "debugEmitProbe": true
+    }
+  ]
+}

@@ -91,9 +91,15 @@ type AccessHub struct {
 	enabled bool
 	bufSize int
 
-	mu    sync.Mutex
-	subs  map[*accessSub]struct{}
-	count atomic.Int64 // == len(subs); read lock-free on the hot path
+	// subs is an atomic pointer to an IMMUTABLE subscriber snapshot. publish loads it
+	// lock-free and iterates it with no mutex on the serve path; subscribe/unsubscribe
+	// rebuild a fresh slice under mu and atomically swap it in (copy-on-write). Writers
+	// are rare (a consumer attaching/detaching), reads are per-request, so COW trades a
+	// cheap slice copy on the rare path for a lock-free fan-out on the hot path.
+	subs  atomic.Pointer[[]*accessSub]
+	count atomic.Int64 // == len(*subs); read lock-free on the hot path
+
+	mu sync.Mutex // serializes writers rebuilding the snapshot
 }
 
 // newAccessHub builds a hub. enabled=false models `access_log off` — subscribe is a
@@ -105,7 +111,7 @@ func newAccessHub(enabled bool) *AccessHub {
 // newAccessHubSize is newAccessHub with an explicit per-subscriber buffer (tests use
 // a tiny buffer to exercise the drop-on-full path deterministically).
 func newAccessHubSize(enabled bool, bufSize int) *AccessHub {
-	return &AccessHub{enabled: enabled, bufSize: bufSize, subs: map[*accessSub]struct{}{}}
+	return &AccessHub{enabled: enabled, bufSize: bufSize}
 }
 
 // Enabled reports whether the hub accepts subscribers (false under `access_log off`).
@@ -123,15 +129,17 @@ func (h *AccessHub) subscriberCount() int64 {
 // drops the record and bumps that subscriber's counter; the server never blocks. The
 // caller MUST gate on subscriberCount()==0 first so this is never reached when idle.
 func (h *AccessHub) publish(rec accessRecord) {
-	h.mu.Lock()
-	for sub := range h.subs {
+	subs := h.subs.Load()
+	if subs == nil {
+		return
+	}
+	for _, sub := range *subs {
 		select {
 		case sub.ch <- rec:
 		default:
 			sub.dropped.Add(1)
 		}
 	}
-	h.mu.Unlock()
 }
 
 // subscribe registers a new consumer and returns its record channel, or nil when the
@@ -142,8 +150,14 @@ func (h *AccessHub) subscribe() *accessSub {
 	}
 	sub := &accessSub{ch: make(chan accessRecord, h.bufSize)}
 	h.mu.Lock()
-	h.subs[sub] = struct{}{}
-	h.count.Store(int64(len(h.subs)))
+	// Copy-on-write: build a fresh snapshot with sub appended and publish it atomically,
+	// so an in-flight publish keeps iterating the old (still-valid) slice.
+	old := h.subs.Load()
+	next := make([]*accessSub, 0, len(deref(old))+1)
+	next = append(next, deref(old)...)
+	next = append(next, sub)
+	h.subs.Store(&next)
+	h.count.Store(int64(len(next)))
 	h.mu.Unlock()
 	return sub
 }
@@ -155,9 +169,33 @@ func (h *AccessHub) unsubscribe(sub *accessSub) {
 		return
 	}
 	h.mu.Lock()
-	if _, ok := h.subs[sub]; ok {
-		delete(h.subs, sub)
-		h.count.Store(int64(len(h.subs)))
+	old := deref(h.subs.Load())
+	idx := -1
+	for i, s := range old {
+		if s == sub {
+			idx = i
+			break
+		}
+	}
+	if idx >= 0 {
+		// Copy-on-write rebuild without sub. A nil snapshot when the last subscriber
+		// leaves is fine — publish's nil-guard treats it as "no subscribers".
+		var next []*accessSub
+		if len(old) > 1 {
+			next = make([]*accessSub, 0, len(old)-1)
+			next = append(next, old[:idx]...)
+			next = append(next, old[idx+1:]...)
+		}
+		h.subs.Store(&next)
+		h.count.Store(int64(len(next)))
 	}
 	h.mu.Unlock()
+}
+
+// deref returns the slice a snapshot pointer holds, or nil for a nil pointer.
+func deref(p *[]*accessSub) []*accessSub {
+	if p == nil {
+		return nil
+	}
+	return *p
 }

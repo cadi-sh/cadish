@@ -25,9 +25,10 @@ metadata:
   RBAC split (Finding 4, least privilege).
 
   The controller's informers watch cluster-wide and reconcile filters by namespace in
-  code, so the READ permissions (endpointslices, ingresses, secrets, configmaps) must be
-  cluster-wide even when `controller.namespaces` restricts which Ingresses are served — a
-  namespace-scoped LIST/WATCH would be denied at the API server and break the informer.
+  code, so the READ permissions (endpointslices, services, ingresses, secrets,
+  configmaps) must be cluster-wide even when `controller.namespaces` restricts which
+  Ingresses are served — a namespace-scoped LIST/WATCH would be denied at the API server
+  and break the informer.
   ingressclasses are cluster-scoped and are always cluster-wide.
 
   But the controller's WRITES are confined to the served namespaces: it patches
@@ -77,13 +78,14 @@ rules:
   resources: ["secrets", "configmaps"]
   verbs: ["get", "list", "watch"]
 {{- end }}
-# The publish Service: the leader status writer reads its LoadBalancer address to
-# populate Ingress status.loadBalancer. Cluster-wide READ, always required.
-# Least privilege: a direct GET of the single publish Service (no Service informer),
-# so `get` alone suffices — no list/watch.
+# Services, two uses (cluster-wide READ, always required): the Layer-1 resolver's
+# Service informer (a multi-port Service referenced by port NUMBER is disambiguated
+# from the Service spec, CAD-11 — the informer watches cluster-wide, so list/watch is
+# required for its cache to sync) and the leader status writer's GET of the single
+# publish Service's LoadBalancer address.
 - apiGroups: [""]
   resources: ["services"]
-  verbs: ["get"]
+  verbs: ["get", "list", "watch"]
 {{- if not $scopedWrites }}
 # Cluster-wide WRITES (default: all namespaces). When controller.namespaces is set these
 # move to per-namespace Roles below so the controller cannot write status/Events globally.

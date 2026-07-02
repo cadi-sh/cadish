@@ -42,10 +42,106 @@ export function canonicalHeaderKey(name) {
   return out;
 }
 
+// isControlByteCode reports whether a code unit is an ASCII control byte (0x00-0x1f or
+// 0x7f DEL) — the bytes pipeline.isControlByte strips. Only ASCII controls are single
+// code units, so a code-unit scan is byte-faithful for them (a multi-byte UTF-8 char's
+// continuation bytes are 0x80-0xbf and are never in range on either side).
+function isControlByteCode(code) {
+  return code < 0x20 || code === 0x7f;
+}
+
+function hasControlByteStr(s) {
+  for (let i = 0; i < s.length; i++) {
+    if (isControlByteCode(s.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+function stripControlByteStr(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (!isControlByteCode(s.charCodeAt(i))) out += s[i];
+  }
+  return out;
+}
+
+// goPathClean is a byte-faithful port of Go's path.Clean (the lexical cleaner
+// pipeline.NormalizePath uses): collapse duplicate slashes, drop "." elements, and
+// resolve ".." against the preceding element (or drop a rooted leading ".."). The
+// empty path becomes ".". Ported line-for-line from the Go lazybuf loop so the edge
+// and the server canonicalize a path IDENTICALLY (F10). Backtracking pops the last
+// element AND its preceding slash (matching Go's out.w-- walk over the removed byte).
+function goPathClean(p) {
+  if (p === "") return ".";
+  const rooted = p.charCodeAt(0) === 0x2f; // '/'
+  const n = p.length;
+  const out = [];
+  let r = 0;
+  let dotdot = 0;
+  if (rooted) {
+    out.push("/");
+    r = 1;
+    dotdot = 1;
+  }
+  while (r < n) {
+    if (p[r] === "/") {
+      // empty path element
+      r++;
+    } else if (p[r] === "." && (r + 1 === n || p[r + 1] === "/")) {
+      // "." element
+      r++;
+    } else if (p[r] === "." && p[r + 1] === "." && (r + 2 === n || p[r + 2] === "/")) {
+      // ".." element: remove the last written element back to the last slash.
+      r += 2;
+      if (out.length > dotdot) {
+        // backtrack: pop the last char, then keep popping until the popped char is '/'
+        let removed = out.pop();
+        while (out.length > dotdot && removed !== "/") {
+          removed = out.pop();
+        }
+      } else if (!rooted) {
+        // cannot backtrack, but not rooted, so append a ".." element.
+        if (out.length > 0) out.push("/");
+        out.push(".");
+        out.push(".");
+        dotdot = out.length;
+      }
+    } else {
+      // real path element: add a separating slash if needed, then copy the element.
+      if ((rooted && out.length !== 1) || (!rooted && out.length !== 0)) out.push("/");
+      for (; r < n && p[r] !== "/"; r++) out.push(p[r]);
+    }
+  }
+  if (out.length === 0) return ".";
+  return out.join("");
+}
+
+// edgeNormalizePath is the byte-faithful port of pipeline.NormalizePath (Go server +
+// conformance): strip ASCII control bytes, then goPathClean, re-appending a meaningful
+// trailing slash and mapping the empty path to "/". Run in newRequest (BEFORE any matcher
+// or cache-key rendering) so the edge keys and path-ACL-decides on the SAME canonical path
+// the Go server does — closing the F10 divergence (`//admin/secret`→`/admin/secret`,
+// `/a//b`→`/a/b`, `/a//`→`/a/`, control bytes stripped). Idempotent, so a pre-normalized
+// input (a runtime test) is unchanged.
+function edgeNormalizePath(p) {
+  if (p === "") return "/";
+  if (hasControlByteStr(p)) {
+    p = stripControlByteStr(p);
+    if (p === "") return "/";
+  }
+  const cleaned = goPathClean(p);
+  if (cleaned === p) return p;
+  if (p.length > 1 && p[p.length - 1] === "/" && cleaned !== "/") return cleaned + "/";
+  return cleaned;
+}
+
 // newRequest normalizes a plain request object into the interpreter's internal
 // shape: a canonicalized header map (name -> [values]), a query map (name ->
 // [values]), and the scalar fields. Geo/device are INPUTS (the server pre-pass /
-// the edge geo injection resolved them); the interpreter only reads them.
+// the edge geo injection resolved them); the interpreter only reads them. The path is
+// canonicalized here (edgeNormalizePath) so EVERY caller — the real worker (buildIReq)
+// and the conformance harness (decide) — matches + keys on the same path the Go server's
+// normalizePath produces (F10).
 export function newRequest(input) {
   const header = new Map();
   const rawHeader = input.header || {};
@@ -65,7 +161,7 @@ export function newRequest(input) {
   return {
     method: input.method || "",
     host: input.host || "",
-    path: input.path || "",
+    path: edgeNormalizePath(input.path || ""),
     query,
     header,
     clientIP: input.clientIP || "",
@@ -129,7 +225,25 @@ function queryGet(req, name) {
 function parseCookies(req) {
   const lines = req.header.get(canonicalHeaderKey("Cookie"));
   const raw = lines && lines.length ? (lines.length === 1 ? lines[0] : lines.join("; ")) : "";
-  if (!raw) return [];
+  // Per-request memo (CAD-55 perf): parseCookies is called ~5-10×/request (the cookie
+  // matcher, cookie_json, the cache-key cookie token, the credential-coverage gate). Memoize
+  // by the raw Cookie CONTENT — not by request identity — so the memo is invalidated exactly
+  // when entry.handle mutates the Cookie header (cookie_allow filter, then the COOKIE-NORM
+  // strip): a different raw value re-parses, an unchanged one returns the cached array. The
+  // returned array is treated read-only by every caller, so sharing it is safe. A masked/spread
+  // request clone shares the same header object, so the content key stays correct across clones.
+  // LOAD-BEARING INVARIANT: the ONLY request field entry.handle mutates mid-decide is the Cookie
+  // header (re-set after cookie_allow filtering). This memo (and resolveUpstream's) is keyed on
+  // that. If a future feature mutates path/query/host or any other header mid-request, these
+  // memos go stale — invalidate or remove them FIRST.
+  if (req && req._cookieRaw === raw && req._cookieParsed !== undefined) return req._cookieParsed;
+  if (!raw) {
+    if (req) {
+      req._cookieRaw = raw;
+      req._cookieParsed = [];
+    }
+    return [];
+  }
   const out = [];
   for (let part of raw.split(";")) {
     part = part.trim();
@@ -148,6 +262,10 @@ function parseCookies(req) {
       value = value.slice(1, -1);
     }
     out.push({ name, value });
+  }
+  if (req) {
+    req._cookieRaw = raw;
+    req._cookieParsed = out;
   }
   return out;
 }
@@ -598,8 +716,8 @@ function nameGlobMatch(patterns, name) {
 // `new RegExp(regex, flags)` (BUG-1). A pattern the projector could NOT faithfully
 // translate is never sent here (it is marked regexUntranslatable + delegated).
 const _reCache = new Map();
-function compiledRegExp(src, flags) {
-  const key = (flags || "") + " " + src;
+export function compiledRegExp(src, flags) {
+  const key = (flags || "") + "\0" + src;
   let re = _reCache.get(key);
   if (re === undefined) {
     re = new RegExp(src, flags || "");
@@ -1112,7 +1230,20 @@ export function selectedKeyCoversAllCookies(ir, req) {
 }
 
 function buildKey(ir, req, ctx) {
-  const selected = selectKeyTokens(ir, ctx);
+  // Select the recipe AND capture its SOURCE-ORDER INDEX (F1 discriminator). Mirrors Go's
+  // selectKeyRecipe: first-match-wins over ir.key.recipes (projected in source order, one per
+  // keyRule), falling back to ir.key.tokens (the v1 flat shape / a no-cache_key default).
+  const recipes = (ir.key && ir.key.recipes) || [];
+  let selected = null;
+  let recipeIdx = -1;
+  for (let i = 0; i < recipes.length; i++) {
+    if (scopeMatches(ir, recipes[i].selector, ctx)) {
+      selected = recipes[i].tokens || [];
+      recipeIdx = i;
+      break;
+    }
+  }
+  if (selected === null) selected = (ir.key && ir.key.tokens) || [];
   // Capture the SELECTED recipe on the request (Finding 1): the authoritative selection,
   // computed on the PRE-derives_from-strip request, that the later credential-coverage and
   // Vary gates reuse via resolvedKeyTokens — so they judge the recipe that BUILT the key,
@@ -1121,7 +1252,12 @@ function buildKey(ir, req, ctx) {
   const tokens = selected && selected.length ? selected : DEFAULT_KEY_TOKENS;
   const parts = [];
   for (const t of tokens) parts.push(renderToken(ir, t, req, ctx));
-  return parts.join(KEY_SEP);
+  const raw = parts.join(KEY_SEP);
+  // Discriminator (F1): prefix the selected recipe's index when the site is SCOPED (>1
+  // recipe) and the render is NON-EMPTY. An empty render keeps the no-key semantics (header
+  // omitted, not cached under a key). Mirrors Go's pipeline.discriminateKey byte-for-byte.
+  if (raw === "" || recipes.length <= 1 || recipeIdx < 0) return raw;
+  return String(recipeIdx) + KEY_SEP + raw;
 }
 
 // selectedDerivedStripCookies returns the sorted request cookies the ACTIVE
@@ -1294,7 +1430,11 @@ function rotr(x, n) {
 }
 
 // sha256Hex returns the lowercase hex SHA-256 of a JS string (UTF-8 bytes).
-function sha256Hex(str) {
+// Exported so the Go↔JS SHA-256 parity test (test/conformance/sha256_parity_test.go)
+// can hash arbitrary long/UTF-8 keys through this hand-rolled implementation and
+// compare byte-for-byte against Go's crypto/sha256 — catching any padding,
+// block-boundary, or 64-bit-length bug that short cache-key fixtures never surface.
+export function sha256Hex(str) {
   const msg = utf8Bytes(str);
   const len = msg.length;
   // Padded length: message + 0x80 + zeros + 8-byte big-endian bit length, to a
@@ -1687,6 +1827,12 @@ function applyHeaderRules(ir, rules, ctx, valReq, cacheStatus, resolveStatus) {
         // (cacheAgeHeader) and materialized from now − storedAt in entry.js.
         continue;
       }
+      if (op.op === "cache_ttl_remaining") {
+        // The remaining fresh TTL is derived from storedAt + ttlMs at delivery time,
+        // not from the header op value. It is surfaced on the deliver decision
+        // (cacheTtlRemainingHeader) and materialized in entry.js.
+        continue;
+      }
       let value = op.value || "";
       if (op.valueIsTmpl) {
         if (!env) env = headerTemplateEnv(ir, valReq);
@@ -1706,10 +1852,38 @@ function resolveUpstream(ir, req) {
   const routes = (ir.recv && ir.recv.route) || [];
   const def = (ir.upstream && ir.upstream.to) || "";
   if (routes.length === 0) return def;
+  // Per-request memo (CAD-55 perf): resolveUpstream runs the full O(routes×matchers) walk and
+  // is invoked ~10×/request (every phase + every selected-key helper rebuilds ctx.upstream via
+  // it). Its ONLY input is `req`, and across a request's lifetime entry.handle mutates just one
+  // request field — the Cookie header (cookie_allow filter + COOKIE-NORM strip). So a memo keyed
+  // on the current raw Cookie value is invalidated precisely when a route condition could see a
+  // different value, preserving Go's per-phase recompute semantics (Go does NOT memoize this) at
+  // one walk per distinct cookie state. resolveUpstream is only ever called on the real phase
+  // request (never a masked/blanked clone), so device/geo masking cannot desync the memo.
+  // LOAD-BEARING INVARIANT (shared with parseCookies): the Cookie header is the ONLY request
+  // field entry.handle mutates mid-decide, so keying on it is sufficient. A future feature that
+  // mutates path/query/host or other headers mid-request makes this memo stale — invalidate or
+  // remove it FIRST.
+  let cookieKey;
+  if (req) {
+    const ck = req.header.get(canonicalHeaderKey("Cookie"));
+    cookieKey = ck && ck.length ? (ck.length === 1 ? ck[0] : ck.join("; ")) : "";
+    if (req._upstream !== undefined && req._upstreamCookie === cookieKey) return req._upstream;
+  }
   // Route conditions evaluate with an empty upstream.
   const ctx = { req, upstream: "", respHeader: null };
-  for (const r of routes) if (scopeMatches(ir, r.scope, ctx)) return r.upstream;
-  return def;
+  let up = def;
+  for (const r of routes) {
+    if (scopeMatches(ir, r.scope, ctx)) {
+      up = r.upstream;
+      break;
+    }
+  }
+  if (req) {
+    req._upstream = up;
+    req._upstreamCookie = cookieKey;
+  }
+  return up;
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,6 +1907,12 @@ export function evalRequest(ir, req) {
   for (const r of (ir.recv && ir.recv.respond) || []) {
     if (req.path === r.path) {
       dec.synthetic = { status: r.status, body: r.body };
+      // headers: the `{ header … }` block ops (CAD-3, additive v9 field). Included
+      // in the decision so entry.js applies them to the synthetic Response and the
+      // conformance suite asserts Go == JS. Omitted when absent so a block-less
+      // respond decision stays byte-identical to the pre-block golden.
+      const ops = shortCircuitHeaderOps(r.headers);
+      if (ops) dec.synthetic.headers = ops;
       return dec;
     }
   }
@@ -1873,7 +2053,22 @@ function evalRedirect(ir, r, ctx) {
   // conformance suite can assert Go and JS agree. Omit when falsy so a plain redirect
   // decision stays byte-identical to the pre-modifier golden (mirrors Go's omitempty).
   if (r.noStore) result.noStore = true;
+  // headers: the `{ header … }` block ops (CAD-3, additive v9 field) — entry.js
+  // applies them AFTER Location + the no_store Cache-Control (Location itself is
+  // skipped there, mirroring the Go server). Omitted when absent (golden parity).
+  const ops = shortCircuitHeaderOps(r.headers);
+  if (ops) result.headers = ops;
   return result;
+}
+
+// shortCircuitHeaderOps normalizes the IR's respond/redirect `{ header … }` block
+// ops (CAD-3) into the decision shape ({op, name, value} with value always a
+// string), mirroring the Go conformance serialization (headerOpOut: value has no
+// omitempty, so a remove op carries value ""). Returns null when there are none so
+// callers omit the field entirely (pre-block goldens stay byte-identical).
+function shortCircuitHeaderOps(ops) {
+  if (!ops || !ops.length) return null;
+  return ops.map((o) => ({ op: o.op, name: o.name, value: o.value || "" }));
 }
 
 function selectorMatches(rule, status, ir, ctx) {
@@ -2157,6 +2352,7 @@ export function evalDeliver(ir, req, respHeader, cacheStatus) {
     cacheKeyHeader: "",
     cacheKeyRaw: false,
     cacheAgeHeader: "",
+    cacheTtlRemainingHeader: "",
   };
   for (const r of headerResp) {
     if (!scopeMatches(ir, r.scope, ctx)) continue;
@@ -2167,6 +2363,7 @@ export function evalDeliver(ir, req, respHeader, cacheStatus) {
         dec.cacheKeyRaw = op.value === "raw";
       }
       if (op.op === "cache_age") dec.cacheAgeHeader = op.name;
+      if (op.op === "cache_ttl_remaining") dec.cacheTtlRemainingHeader = op.name;
     }
   }
   for (const sc of (ir.response && ir.response.stripCookies) || []) {
@@ -2250,20 +2447,88 @@ export function resolveOnError(ir, req) {
   return null;
 }
 
+// clientAcceptsEncoding reports whether a client's Accept-Encoding header accepts the given
+// content-coding — a faithful port of the Go server's ClientAcceptsEncoding (handler.go).
+// identity (or an empty coding) is always acceptable. A coding is accepted when listed with a
+// non-zero q, or when `*` is listed with a non-zero q. An empty Accept-Encoding field-value
+// is treated as identity-only, so a non-identity coding is NOT accepted: this is exact for a
+// PRESENT-but-empty Accept-Encoding (RFC 9110 §12.5.3 — an empty field means only identity is
+// acceptable) but the callers also map an ABSENT Accept-Encoding to "", which is STRICTER than
+// RFC 9110 for that case (an absent field means ANY coding is acceptable). That fail-closed
+// choice is deliberate and mirrors the Go server exactly (no Go↔JS divergence; relaxing it is
+// tracked in CAD-33). Token matching is case-insensitive. The whole stored
+// Content-Encoding string is passed as `coding` (mirroring the server), so a multi-coding value
+// only matches a `*` and otherwise fails closed to a fresh origin negotiation.
+// `acceptEncoding` must be the COMBINED field-value (all lines joined with ", ") — exactly
+// what Headers.get returns in the worker and what the Go server now joins itself.
+export function clientAcceptsEncoding(acceptEncoding, coding) {
+  if (coding === "" || coding.toLowerCase() === "identity") return true;
+  let star = false;
+  for (const part of acceptEncoding.split(",")) {
+    let tok = part;
+    let accepted = true;
+    const i = part.indexOf(";");
+    if (i >= 0) {
+      tok = part.slice(0, i);
+      accepted = qParamAccepts(part.slice(i + 1));
+    }
+    tok = tok.trim();
+    if (tok.toLowerCase() === coding.toLowerCase()) return accepted;
+    if (tok === "*") star = accepted;
+  }
+  return star;
+}
+
+// qParamAccepts reports whether a member's parameter list (everything after the member's
+// first ';') REFUSES the coding via q=0 — the mirror of Go's qParamAccepts (handler.go).
+// Params are split on ';' and inspected individually (never an index into a case-folded
+// copy applied to the original string), so `gzip;q=0;level=1` reads q as `0`, not
+// `0;level=1`, and length-changing case folds (U+212A) cannot desynchronize the match.
+// The FIRST q param wins; an unparseable q value fails open (accepted).
+function qParamAccepts(params) {
+  for (const raw of params.split(";")) {
+    const p = raw.trim();
+    if (p.length < 2 || (p[0] !== "q" && p[0] !== "Q") || p[1] !== "=") continue;
+    const v = p.slice(2).trim();
+    const f = parseQValue(v);
+    return !(f !== null && f === 0);
+  }
+  return true;
+}
+
+// parseQValue parses v as a plain unsigned decimal qvalue: digits with at most one '.',
+// at least one digit (Go parseQValue's exact grammar — no signs, exponents, hex, Inf/NaN).
+// Returns the number, or null when v is not that shape (the caller fails open). The shape
+// gate keeps parseFloat's lenient prefix-parsing from diverging from Go's strconv.
+function parseQValue(v) {
+  if (!/^([0-9]+(\.[0-9]*)?|\.[0-9]+)$/.test(v)) return null;
+  return parseFloat(v);
+}
+
 // decideOutage lowers the worker's origin-failure serving precedence (D76/Fix #2),
 // mirroring the server's handleOriginError ordering. `salvageable` says a stored copy is
-// still within its max_stale window (the worker's cache.peek would return it).
+// still within its max_stale window (the worker's cache.peek would return it);
+// salvageEncoding is that copy's stored Content-Encoding ("" ⇒ identity).
 // outageStatus is the status the origin RETURNED (0 ⇒ a THROWN transport failure, the
 // legacy model). Precedence:
-//   1. servable stale copy within max_stale (any failure shape).
+//   1. servable stale copy within max_stale (any failure shape) — BUT only when its
+//      stored Content-Encoding is acceptable to THIS client's Accept-Encoding (CAD-7):
+//      the cache key does not partition by encoding, so a copy this client cannot
+//      decode is NOT servable and the chain falls through (the worker's peekSalvage
+//      guard, mirroring the Go server's serveFromCache clientAcceptsEncoding check).
 //   2. negative cache — ONLY for a RETURNED status that evalResponse marks cacheable
 //      (a transport failure has no status to negatively cache): store + serve it.
 //   3. the first matching on_error synthetic.
 //   4. the bare outcome: forward the returned status (bareStatus) for a returned failure,
 //      or 502 (bareError) for a thrown transport failure.
 // Returns the neutral outage decision the conformance suite compares against Go.
-export function decideOutage(ir, req, salvageable, outageStatus = 0) {
-  if (salvageable) return { kind: "stale" };
+export function decideOutage(ir, req, salvageable, outageStatus = 0, salvageEncoding = "") {
+  // headerCombined, NOT headerGet: the worker runtime reads request.headers.get(), which
+  // RFC-joins every Accept-Encoding field line with ", " — a first-line-only read here
+  // diverged from the worker (and from the Go server, which now joins Values the same way).
+  if (salvageable && clientAcceptsEncoding(headerCombined(req, "Accept-Encoding"), salvageEncoding)) {
+    return { kind: "stale" };
+  }
   // Negative caching is reachable only when the origin RETURNED a status. The Go server
   // passes the origin response headers to EvalResponse; the conformance harness models the
   // returned status via the case's origin.header, which decide() carries on req's context
@@ -2458,6 +2723,10 @@ export function decide(ir, input) {
   // so fixtures without +cache_age produce identical goldens to the pre-feature state
   // (the field is absent in both Go and JS output, not a diverging empty string).
   if (!deliver.cacheAgeHeader) delete deliver.cacheAgeHeader;
+  // Same omitempty trim for cacheTtlRemainingHeader (mirrors Go's json:",omitempty" on
+  // CacheTTLRemainingHeader): fixtures without +cache_ttl_remaining produce identical
+  // goldens on both sides (field absent, not a diverging empty string).
+  if (!deliver.cacheTtlRemainingHeader) delete deliver.cacheTtlRemainingHeader;
   // `replace` body transform probe (D75): apply the matched transforms to the case
   // body with the IR cap + skip gating, the Go↔JS byte-identity assertion (incl.
   // over-cap pass-through). With no body the result is ("", false), matching Go.
@@ -2481,7 +2750,7 @@ export function decide(ir, input) {
   // response header; thread it onto req the same way the harness feeds origin.header.
   if (input.originFailed) {
     req._outageRespHeader = respHeader;
-    out.outage = decideOutage(ir, req, !!input.salvageable, input.outageStatus || 0);
+    out.outage = decideOutage(ir, req, !!input.salvageable, input.outageStatus || 0, input.salvageEncoding || "");
   }
   return out;
 }

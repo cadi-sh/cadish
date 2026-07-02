@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+	"golang.org/x/net/publicsuffix"
 )
 
 // New-name ACME issuance rate limit. cadish has no DNS-01, so a wildcard/on-demand site
@@ -28,6 +29,29 @@ import (
 const (
 	newCertBurst         = 50 // immediate burst (onboarding many subdomains at once)
 	newCertRefillPerHour = 20 // steady new-cert orders per hour after the burst
+)
+
+// Per-registered-domain sub-cap on GENUINELY-NEW on-demand issuance, checked IN ADDITION to the
+// global bucket above (BOTH must admit for a new order). The global bucket guards the ACCOUNT's
+// new-order rate; it does NOT guard the SEPARATE per-registered-domain limit. Let's Encrypt caps
+// issuance at ~50 certificates per registered domain (eTLD+1) per week. Under an operator wildcard
+// DNS (`*.example.com` → cadish) a flood of distinct random `<rand>.example.com` SNIs each ACTUALLY
+// issues (the HTTP-01/TLS-ALPN-01 challenge succeeds), so within the global account-order budget a
+// flood can still burn the whole ~50/week budget for that one registered domain and block
+// legitimate new-subdomain issuance for a WEEK. This second token bucket, keyed by the SNI's
+// registered domain, bounds on-demand issuance well under ~50/week per domain: a small burst then a
+// slow trickle. It is bounded to maxTrackedDomains entries so tracking many domains can't itself
+// leak memory. Already-issued names (served from cache), the fast path, and the in-flight challenge
+// handshake all bypass it — only a brand-new ACME order consults it.
+const (
+	perDomainCertBurst         = 40   // immediate burst per registered domain (< LE's ~50/week)
+	perDomainCertRefillPerHour = 0.25 // one token every 4h — a slow steady per-domain trickle
+	// maxTrackedDomains bounds the per-domain bucket map so a flood spread across many distinct
+	// registered domains cannot make the map itself grow without bound; when full, the
+	// least-recently-seen bucket is evicted. A re-created bucket starts at full burst, which only
+	// ever loosens the per-domain cap (never wrongly tightens it) and leaves the global bucket and
+	// the LE weekly limit still in force.
+	maxTrackedDomains = 4096
 )
 
 // issuanceLimiter is a tiny token bucket for new-name ACME orders. now is injectable for tests.
@@ -78,6 +102,118 @@ func (l *issuanceLimiter) available() bool {
 	return l.tokens >= 1
 }
 
+// registeredDomain returns the eTLD+1 (registered domain) of host — the unit Let's Encrypt meters
+// its ~50-certs/week issuance limit against — using the public suffix list
+// (golang.org/x/net/publicsuffix, already a dependency of this module). If host has no recognizable
+// public suffix (an internal/unlisted TLD, an IP literal, a bare label), it falls back to the raw
+// host, which is still a stable per-domain key.
+func registeredDomain(host string) string {
+	host = normalizeHost(host)
+	if d, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && d != "" {
+		return d
+	}
+	return host
+}
+
+// domainBucket is one registered-domain token bucket. lastSeen drives LRU eviction of the map.
+type domainBucket struct {
+	tokens   float64
+	last     time.Time // last refill instant
+	lastSeen time.Time // last touched (for eviction)
+}
+
+// perDomainLimiter caps GENUINELY-NEW on-demand issuance per registered domain (eTLD+1) — the
+// second gate after the global issuanceLimiter (both must admit). It holds a bounded map of token
+// buckets keyed by registered domain; the bound (maxTrackedDomains) stops the map itself from
+// leaking memory under a flood spread across many registered domains. now is injectable for tests.
+type perDomainLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*domainBucket
+	now     func() time.Time
+}
+
+func newPerDomainLimiter(now func() time.Time) *perDomainLimiter {
+	if now == nil {
+		now = time.Now
+	}
+	return &perDomainLimiter{buckets: map[string]*domainBucket{}, now: now}
+}
+
+// refillLocked accrues tokens for the elapsed time, capped at the burst, and marks the bucket
+// seen. Caller holds mu.
+func (p *perDomainLimiter) refillLocked(b *domainBucket) {
+	t := p.now()
+	b.tokens += (perDomainCertRefillPerHour / 3600.0) * t.Sub(b.last).Seconds()
+	if b.tokens > perDomainCertBurst {
+		b.tokens = perDomainCertBurst
+	}
+	b.last = t
+	b.lastSeen = t
+}
+
+// bucketFor returns the bucket for host's registered domain, creating it (at full burst) if
+// absent. When the map is at maxTrackedDomains it first evicts the least-recently-seen entry so
+// the map cannot grow without bound. Caller holds mu.
+func (p *perDomainLimiter) bucketFor(host string) *domainBucket {
+	dom := registeredDomain(host)
+	if b, ok := p.buckets[dom]; ok {
+		return b
+	}
+	if len(p.buckets) >= maxTrackedDomains {
+		p.evictOldestLocked()
+	}
+	t := p.now()
+	b := &domainBucket{tokens: perDomainCertBurst, last: t, lastSeen: t}
+	p.buckets[dom] = b
+	return b
+}
+
+// evictOldestLocked removes the least-recently-seen bucket. Caller holds mu.
+func (p *perDomainLimiter) evictOldestLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for k, b := range p.buckets {
+		if oldestKey == "" || b.lastSeen.Before(oldest) {
+			oldestKey, oldest = k, b.lastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(p.buckets, oldestKey)
+	}
+}
+
+// available reports whether host's registered domain currently has a token WITHOUT consuming it
+// (a peek), refilling first. Mirrors issuanceLimiter.available so GetCertificate can refuse a
+// flooded domain cheaply before the on-disk probe.
+func (p *perDomainLimiter) available(host string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketFor(host)
+	p.refillLocked(b)
+	return b.tokens >= 1
+}
+
+// allow consumes one token from host's registered-domain bucket, refilling first. Returns false
+// when that domain's budget is spent.
+func (p *perDomainLimiter) allow(host string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := p.bucketFor(host)
+	p.refillLocked(b)
+	if b.tokens >= 1 {
+		b.tokens--
+		return true
+	}
+	return false
+}
+
+// size reports the number of tracked registered-domain buckets (test observability for the bound).
+func (p *perDomainLimiter) size() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.buckets)
+}
+
 // acmeSource is the capability the Manager needs from an ACME provider: resolve
 // certificates (including the TLS-ALPN-01 challenge) and serve the HTTP-01
 // challenge on :80. It is an interface so tests can inject a fake in place of a
@@ -107,7 +243,11 @@ type autocertSource struct {
 	// is WARMED from disk at startup (warmIssued) so a restart recognizes already-issued names
 	// without a per-handshake probe, and so the limiter peek can refuse unknown names cheaply.
 	limiter *issuanceLimiter
-	issued  sync.Map // name -> struct{}: names known issued (in mgr's cache / on disk)
+	// perDomain bounds GENUINELY-NEW orders per registered domain (eTLD+1), checked IN ADDITION to
+	// limiter (both must admit). It guards the SEPARATE Let's Encrypt ~50-certs/registered-domain/
+	// week limit that the global account-order bucket does not cover (self-DoS under wildcard DNS).
+	perDomain *perDomainLimiter
+	issued    sync.Map // name -> struct{}: names known issued (in mgr's cache / on disk)
 	// probes counts on-disk issued-cert probes (HasIssuedCert) — test observability for the
 	// R41 guard that a rate-limited (refused) handshake performs NO filesystem lookup.
 	probes atomic.Int64
@@ -130,7 +270,7 @@ func newAutocertSource(cacheDir, email string, policy autocert.HostPolicy, direc
 	if directoryURL != "" || httpClient != nil {
 		m.Client = &acme.Client{DirectoryURL: directoryURL, HTTPClient: httpClient}
 	}
-	s := &autocertSource{mgr: m, cache: cache, limiter: newIssuanceLimiter(time.Now)}
+	s := &autocertSource{mgr: m, cache: cache, limiter: newIssuanceLimiter(time.Now), perDomain: newPerDomainLimiter(time.Now)}
 	s.warmIssued()
 	return s
 }
@@ -227,6 +367,11 @@ func certCoversHost(cacheBlob []byte, host string) bool {
 // name is refused REGARDLESS of any disk probe, and startup warming guarantees every
 // genuinely-issued name is already in `issued` — so we peek the limiter BEFORE the on-disk
 // probe and refuse a spent-budget name with no filesystem lookup at all.
+//
+// Two independent budgets gate a brand-new order and BOTH must admit: the global bucket (account
+// new-order rate) and a per-registered-domain bucket (the LE ~50-certs/registered-domain/week
+// limit). The per-domain gate is what stops a `*.example.com` wildcard flood — where each random
+// SNI genuinely issues — from burning one registered domain's whole weekly budget.
 func (a *autocertSource) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	// A challenge handshake is part of validating an in-flight order — never rate-limit it.
 	if hasProto(hello.SupportedProtos, acme.ALPNProto) {
@@ -239,10 +384,15 @@ func (a *autocertSource) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certif
 	if _, ok := a.issued.Load(name); ok {
 		return a.mgr.GetCertificate(hello) // already served this run / warmed from disk
 	}
-	// Not known-issued. If the budget is spent, this name is refused either way — and warming
-	// already memoized every issued name above — so refuse WITHOUT probing the filesystem.
+	// Not known-issued. If EITHER budget is spent, this name is refused either way — and warming
+	// already memoized every issued name above — so refuse WITHOUT probing the filesystem. Peek
+	// the global bucket first: it short-circuits, so a spent global budget never creates a
+	// per-domain map entry for an unknown SNI (the map stays bounded under a cross-domain flood).
 	if !a.limiter.available() {
 		return nil, fmt.Errorf("tlsacme: new-certificate issuance rate limit reached, refusing on-demand issuance for %q (random-SNI flood guard)", name)
+	}
+	if !a.perDomain.available(name) {
+		return nil, fmt.Errorf("tlsacme: new-certificate issuance rate limit reached, refusing on-demand issuance for %q (per-registered-domain flood guard)", name)
 	}
 	// Budget available: the name may still be an already-issued cert (issued out-of-band or by
 	// another process sharing the cache after startup). Probe disk before ordering.
@@ -250,8 +400,12 @@ func (a *autocertSource) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certif
 		a.issued.Store(name, struct{}{})
 		return a.mgr.GetCertificate(hello)
 	}
-	// A brand-new name → a new ACME order. Consume the new-cert budget now (a race may have
-	// drained the last token since the peek — fail closed toward refusing the new order).
+	// A brand-new name → a new ACME order. Consume BOTH budgets now (a race may have drained the
+	// last token since the peek — fail closed toward refusing the new order). Consume the
+	// per-domain token first so a spent per-domain budget doesn't needlessly burn a global token.
+	if !a.perDomain.allow(name) {
+		return nil, fmt.Errorf("tlsacme: new-certificate issuance rate limit reached, refusing on-demand issuance for %q (per-registered-domain flood guard)", name)
+	}
 	if !a.limiter.allow() {
 		return nil, fmt.Errorf("tlsacme: new-certificate issuance rate limit reached, refusing on-demand issuance for %q (random-SNI flood guard)", name)
 	}

@@ -10,13 +10,11 @@ import (
 	"time"
 
 	"github.com/cadi-sh/cadish/internal/cadishfile"
-	"github.com/cadi-sh/cadish/internal/cfsign"
 	"github.com/cadi-sh/cadish/internal/cluster"
 	"github.com/cadi-sh/cadish/internal/lb"
 	"github.com/cadi-sh/cadish/internal/origin"
 	"github.com/cadi-sh/cadish/internal/origin/chain"
 	"github.com/cadi-sh/cadish/internal/origin/httporigin"
-	"github.com/cadi-sh/cadish/internal/origin/s3origin"
 )
 
 // siteOrigins is the fully-built origin layer for one site.
@@ -47,56 +45,35 @@ func buildOrigins(site *cadishfile.Site, epRes lb.EndpointResolver) (*siteOrigin
 		epRes:   epRes,
 	}
 	var order []string
-	var chainNames []string
 
-	for _, n := range site.Body {
-		d, ok := n.(*cadishfile.Directive)
-		if !ok {
-			continue
+	// ONE structural traversal (shared with the check/validate path). Per pool we
+	// lower then construct IMMEDIATELY, preserving buildOne's per-item interleave so
+	// the first error — whether a lowering (parse) or construction (e.g. a missing
+	// cfsign PEM) failure — is byte-identical to the old walk.
+	chainNames, err := walkUpstreamDirectives(site, func(d *cadishfile.Directive, name string) error {
+		spec, lerr := so.lowerOne(d, name, true) // openFiles=true: run path loads the ca_file PEM
+		if lerr != nil {
+			return lerr
 		}
-		switch d.Name {
-		case "upstream", "cluster":
-			// A nameless `cluster { peers … }` is a membership block (internal/cluster),
-			// not an upstream pool — it is built separately by buildCluster. Skip it
-			// here so it isn't mistaken for a pool needing a name.
-			if d.Name == "cluster" && cluster.IsMembershipBlock(d) {
-				continue
-			}
-			if len(d.Args) < 1 {
-				return nil, compileErr(d.Pos, d.Name+" needs a name")
-			}
-			name := d.Args[0].Raw
-			if _, dup := so.origins[name]; dup {
-				return nil, compileErr(d.Pos, "duplicate "+d.Name+" "+quoteName(name))
-			}
-			o, err := so.buildOne(d, name)
-			if err != nil {
-				return nil, err
-			}
-			so.origins[name] = o
-			order = append(order, name)
-		case "origin":
-			names, err := parseOriginChain(d)
-			if err != nil {
-				return nil, err
-			}
-			chainNames = names
+		o, cerr := so.constructOne(spec)
+		if cerr != nil {
+			return cerr
 		}
-	}
-
-	if len(so.origins) == 0 {
-		return nil, fmt.Errorf("%s: site %q has no `upstream` to fetch from", site.Pos, firstAddr(site))
+		so.origins[name] = o
+		order = append(order, name)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	switch {
 	case len(chainNames) > 0:
 		members := make([]origin.Origin, 0, len(chainNames))
 		for _, name := range chainNames {
-			o, ok := so.origins[name]
-			if !ok {
-				return nil, fmt.Errorf("%s: origin chain references undeclared upstream %q", site.Pos, name)
-			}
-			members = append(members, o)
+			// walkUpstreamDirectives already verified every chain member is declared,
+			// so the lookup always hits.
+			members = append(members, so.origins[name])
 		}
 		ch, err := chain.New(members)
 		if err != nil {
@@ -109,159 +86,6 @@ func buildOrigins(site *cadishfile.Site, epRes lb.EndpointResolver) (*siteOrigin
 		so.defName = order[0]
 	}
 	return so, nil
-}
-
-// buildOne builds a single upstream/cluster origin and records its sticky spec and
-// lb pool (for Start) as side effects on so.
-func (so *siteOrigins) buildOne(d *cadishfile.Directive, name string) (origin.Origin, error) {
-	bucket, hasSign := scanUpstreamFlags(d)
-
-	// S3-compatible upstream: a `bucket` directive selects s3origin. Credentials are
-	// read from the block (`access_key`/`secret_key`/`region`, env-substituted at load),
-	// or `anonymous` (also implied when no creds are given) for a public bucket. Without
-	// this wiring the SDK signed with EMPTY creds and S3/MinIO returned 502.
-	if bucket != "" {
-		to := firstTo(d)
-		if to == "" {
-			return nil, compileErr(d.Pos, "upstream "+quoteName(name)+" has a bucket but no `to` endpoint")
-		}
-		creds := parseS3Creds(d)
-		region := creds.region
-		if region == "" {
-			region = "us-east-1"
-		}
-		return s3origin.New(s3origin.Config{
-			Endpoint:     to,
-			Region:       region,
-			Bucket:       bucket,
-			AccessKey:    creds.access,
-			SecretKey:    creds.secret,
-			Anonymous:    creds.anonymous,
-			UsePathStyle: true,
-		}), nil
-	}
-
-	// Signed HTTP upstream (CloudFront): wrap the backend in a cfsign.Origin that
-	// re-signs each request URL with the CloudFront private key before fetching —
-	// the S3-miss → CloudFront-resign fallback. It is a plain origin.Origin, so it
-	// composes with `origin chain`.
-	if hasSign {
-		return so.buildSignedOrigin(d, name)
-	}
-
-	// Host-header policy (backlog #11): `host_header preserve|origin|<value>` in the
-	// upstream block. Default is preserve (forward the client Host).
-	hh, err := parseHostHeader(d)
-	if err != nil {
-		return nil, err
-	}
-
-	// Transport knobs: the gap-H6 knobs (`sni <server-name>`, `http_reuse never`)
-	// and the TLSVERIFY knobs (`tls_insecure`, `ca_file <path>`, `alpn <proto…>`).
-	// All default to the zero value (no SNI override, keep-alive on, full origin TLS
-	// verification, Go-default ALPN), so an upstream that sets none is byte-for-byte
-	// unchanged. openFiles=true: the CA PEM is loaded+validated HERE (run time / config.Load)
-	// so a bad CA fails loudly at startup.
-	tp, err := parseTransportPolicy(d, true)
-	if err != nil {
-		return nil, err
-	}
-
-	// Trivial upstream — a single `to` backend with no load-balancing features
-	// (no sticky/health/shard/policy/timeout/max_conns) — stays a plain httporigin
-	// so the hot single-origin path never pays for the lb pool machinery. The
-	// transport knobs are tweaks (not lb features), so a single-`to` upstream that
-	// sets them STAYS on the fast path; we just forward the matching Options.
-	if isTrivialUpstream(d) {
-		// Validate + NORMALIZE the single `to` through the SAME lb.ParseTarget the pooled
-		// path and `cadish check` (config.ParseUpstreamURL) use, so all three agree on
-		// what a trivial upstream accepts. Two check↔run divergences came from feeding the
-		// RAW token straight to httporigin.New here:
-		//   - a scheme-less `to host:port` (which lb.ParseTarget normalizes by prepending
-		//     http://, the documented "implies http") was rejected by httporigin.New ("base
-		//     URL must be http or https") — check passed, run failed; and
-		//   - an SSRF link-local / cloud-metadata literal (e.g. http://169.254.169.254) is
-		//     REJECTED by lb.ParseTarget but httporigin.New proxied to it — check rejected,
-		//     run silently bypassed the SSRF guard on the trivial fast path.
-		// Routing through ParseTarget (and using its normalized Target.Raw as the base URL)
-		// closes both while keeping the trivial httporigin fast path.
-		rawTo, toPos := firstToArg(d)
-		tgt, terr := lb.ParseTarget(rawTo, toPos)
-		if terr != nil {
-			return nil, terr
-		}
-		opts := []httporigin.Option{httporigin.WithHostPolicy(hh.Policy, hh.Value)}
-		if tp.sni != "" {
-			opts = append(opts, httporigin.WithSNI(tp.sni))
-		}
-		if tp.disableReuse {
-			opts = append(opts, httporigin.WithDisableKeepAlives(true))
-		}
-		if tp.insecure {
-			opts = append(opts, httporigin.WithInsecureTLS(true))
-		}
-		if tp.caPool != nil {
-			opts = append(opts, httporigin.WithRootCAs(tp.caPool))
-		}
-		if len(tp.alpn) != 0 {
-			opts = append(opts, httporigin.WithALPN(tp.alpn))
-		}
-		return httporigin.New(tgt.Raw, opts...)
-	}
-
-	// Everything else is a load-balanced pool (one or many backends).
-	cfg, err := parseLBConfig(d)
-	if err != nil {
-		return nil, err
-	}
-	cfg.HostHeader = hh
-	cfg.SNI = tp.sni
-	cfg.DisableReuse = tp.disableReuse
-	// TLSVERIFY: config is authoritative (it loads the CA pool and enforces the
-	// tls_insecure⊕ca_file exclusion); set the resolved values on the pool so the
-	// origin factory, health probe and fingerprint all see them.
-	cfg.Insecure = tp.insecure
-	cfg.CAFile = tp.caFile
-	cfg.RootCAs = tp.caPool
-	cfg.CAPEMHash = tp.caPEMHash
-	cfg.ALPN = tp.alpn
-	opts := []lb.Option{}
-	if so.epRes != nil && directiveHasK8sBackend(d) {
-		opts = append(opts, lb.WithEndpointResolver(so.epRes))
-	}
-	up, err := lb.New(cfg, opts...)
-	if err != nil {
-		return nil, compileErr(d.Pos, d.Name+" "+quoteName(name)+": "+err.Error())
-	}
-	if cfg.Sticky != nil {
-		so.sticky[name] = cfg.Sticky
-	}
-	so.pools = append(so.pools, up)
-	return up, nil
-}
-
-// buildSignedOrigin builds a CloudFront-signing origin for a `sign cloudfront …`
-// upstream. The distribution is the upstream's `to` URL; the signer uses the
-// directive's key-pair id, private-key PEM and optional ttl.
-//
-//	upstream cloudfront {
-//	    to   https://d111111abcdef8.cloudfront.net
-//	    sign cloudfront <key-pair-id> key <private-key.pem> [ttl 5m]
-//	}
-func (so *siteOrigins) buildSignedOrigin(d *cadishfile.Directive, name string) (origin.Origin, error) {
-	to := firstTo(d)
-	if to == "" {
-		return nil, compileErr(d.Pos, "upstream "+quoteName(name)+" has no `to` backend")
-	}
-	sc, err := parseSign(d)
-	if err != nil {
-		return nil, err
-	}
-	signer, err := cfsign.NewFromPEM(to, sc.keyPairID, sc.pemPath)
-	if err != nil {
-		return nil, compileErr(d.Pos, "upstream "+quoteName(name)+": "+err.Error())
-	}
-	return cfsign.NewOrigin(signer, sc.ttl), nil
 }
 
 // signConfig is a parsed `sign cloudfront …` directive.

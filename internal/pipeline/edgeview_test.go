@@ -28,7 +28,7 @@ func TestEdgeViewMatcherPatterns(t *testing.T) {
         @globs path /a/* *.css /exact *mid*end
         cache_ttl default ttl 1m
     }`)
-	ms := p.EdgeMatchers()
+	ms := p.ViewMatchers()
 
 	host := ms["paths"]
 	if host.Kind != "host" || strings.Join(host.Patterns, ",") != "example.com" {
@@ -57,7 +57,7 @@ func TestEdgeViewHostWildcard(t *testing.T) {
         @h host *.example.com api.example.com
         cache_ttl default ttl 1m
     }`)
-	h := p.EdgeMatchers()["h"]
+	h := p.ViewMatchers()["h"]
 	joined := strings.Join(h.Patterns, ",")
 	if !strings.Contains(joined, "*.example.com") || !strings.Contains(joined, "api.example.com") {
 		t.Errorf("host patterns = %v", h.Patterns)
@@ -70,7 +70,7 @@ func TestEdgeViewKeyTokens(t *testing.T) {
         cache_key method host path query_allow a b* header:X-Foo {sticky}
         cache_ttl default ttl 1m
     }`)
-	toks := p.EdgeKeyTokens()
+	toks := p.ViewKeyTokens()
 	var kinds []string
 	for _, tk := range toks {
 		kinds = append(kinds, tk.Kind)
@@ -96,7 +96,7 @@ func TestEdgeViewKeyTokensQueryStrip(t *testing.T) {
         cache_key method host path query_strip utm_* gclid
         cache_ttl default ttl 1m
     }`)
-	toks := p.EdgeKeyTokens()
+	toks := p.ViewKeyTokens()
 	var found bool
 	for _, tk := range toks {
 		if tk.Kind == "query_strip" {
@@ -120,7 +120,7 @@ func TestEdgeViewDefaultKey(t *testing.T) {
 	p := compileSite(t, `example.com {
         cache_ttl default ttl 1m
     }`)
-	toks := p.EdgeKeyTokens()
+	toks := p.ViewKeyTokens()
 	if len(toks) != 3 || toks[0].Kind != "method" || toks[2].Kind != "path" {
 		t.Errorf("default key = %+v", toks)
 	}
@@ -132,7 +132,7 @@ func TestEdgeViewTTLFromHeader(t *testing.T) {
 	p := compileSite(t, `example.com {
         cache_ttl default from_header X-Cache-Ttl grace 1h
     }`)
-	rules := p.EdgeTTLRules()
+	rules := p.ViewTTLRules()
 	if len(rules) != 1 {
 		t.Fatalf("ttl rules = %d, want 1", len(rules))
 	}
@@ -144,13 +144,13 @@ func TestEdgeViewTTLFromHeader(t *testing.T) {
 	}
 }
 
-// TestEdgeKindNameIP: edgeKindName(kindIP) returns "ip" — the SERVER-ONLY kind name in
+// TestEdgeKindNameIP: matcherKindKeyword(kindIP) returns "ip" — the SERVER-ONLY kind name in
 // serverOnlyEdgeKinds. The projector (projectMatcher) marks an "ip" matcher ServerOnly and
 // delegates / fails open every directive that references it, instead of skipping it and
 // leaving a dangling scope reference the runtime silently mis-evaluates (R02).
 func TestEdgeKindNameIP(t *testing.T) {
-	if got := edgeKindName(kindIP); got != "ip" {
-		t.Fatalf("edgeKindName(kindIP) = %q, want \"ip\" (the server-only kind)", got)
+	if got := matcherKindKeyword(kindIP); got != "ip" {
+		t.Fatalf("matcherKindKeyword(kindIP) = %q, want \"ip\" (the server-only kind)", got)
 	}
 }
 
@@ -160,9 +160,9 @@ func TestEdgeKindNameIP(t *testing.T) {
 // ServerOnly.
 func TestEdgeViewIPMatcherNoPanic(t *testing.T) {
 	m := &matcher{kind: kindIP}
-	em := m.edgeView()
+	em := m.factView()
 	if em.Kind != "ip" {
-		t.Fatalf("edgeView(ip).Kind = %q, want \"ip\"", em.Kind)
+		t.Fatalf("factView(ip).Kind = %q, want \"ip\"", em.Kind)
 	}
 }
 
@@ -177,7 +177,7 @@ func TestEdgeMatchersProjectsIPServerOnly(t *testing.T) {
         deny @ru
         cache_ttl default ttl 1m
     }`)
-	em, ok := p.EdgeMatchers()["office"]
+	em, ok := p.ViewMatchers()["office"]
 	if !ok {
 		t.Fatal("@office ip matcher must be projected (as a server-only `ip` view) so an ip-scoped directive fails closed")
 	}

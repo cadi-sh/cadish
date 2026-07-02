@@ -43,6 +43,12 @@ type ServerConfig struct {
 //	    idle_timeout 120s
 //	  }
 //	}
+//
+// GLOBAL-BLOCK CONSUMER: this reads the top-level `server` directive from f.Global.Body.
+// The keyword MUST be listed in cadishfile.GlobalBlockDirectives (the authoritative
+// allowlist) — a global directive no consumer allowlists is flagged dead by `cadish
+// check` / `cadish run` (CAD-62). If you add or rename the directive here, update that
+// map (a config-package guard test enforces this).
 func serverConfigFromFile(f *cadishfile.File) (*ServerConfig, error) {
 	if f == nil || f.Global == nil {
 		return nil, nil

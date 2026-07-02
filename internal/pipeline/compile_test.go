@@ -3,6 +3,8 @@ package pipeline
 import (
 	"strings"
 	"testing"
+
+	"github.com/cadi-sh/cadish/internal/cadishfile"
 )
 
 func TestCompileErrors(t *testing.T) {
@@ -27,6 +29,10 @@ func TestCompileErrors(t *testing.T) {
 		{"header-set-no-value", "x {\n cache_key path\n header X-Foo\n}\n", "needs a value"},
 		{"route-unknown-upstream", "x {\n upstream web { to http://x }\n @s host_regex ^s\n route @s -> ghost\n}\n", "not a declared upstream"},
 		{"respond-bad-code", "x {\n respond /h abc OK\n}\n", "status must be a number"},
+		{"respond-status-too-high", "x {\n respond /x 70000\n}\n", "range 100–599"},
+		{"respond-status-too-low", "x {\n respond /x 42\n}\n", "range 100–599"},
+		{"respond-scoped-status-out-of-range", "x {\n @s host_regex ^s\n respond @s 700\n}\n", "range 100–599"},
+		{"on-error-status-out-of-range", "x {\n upstream web { to http://x }\n respond on_error 999 down\n}\n", "range 100–599"},
 		{"duplicate-matcher", "x {\n @m path /a/*\n @m path /b/*\n}\n", "duplicate matcher"},
 		{"purge-no-when", "x {\n purge header X-T t\n}\n", "when"},
 		{"redirect-extra-arg", "x {\n redirect ^/a$ 301 /b /c\n}\n", "extra"},
@@ -43,6 +49,28 @@ func TestCompileErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRespondStatusInRangeCompiles guards the F7 fix: a valid in-range status still
+// compiles for all three respond/on_error forms (the range check must not over-reject).
+func TestRespondStatusInRangeCompiles(t *testing.T) {
+	for _, src := range []string{
+		"x {\n respond /x 503 nope\n}\n",                                      // exact-path form
+		"x {\n @s host_regex ^s\n respond @s 429\n}\n",                        // scoped form
+		"x {\n upstream web { to http://x }\n respond on_error 503 down\n}\n", // on_error
+	} {
+		if _, err := compileForTest(src); err != nil {
+			t.Errorf("in-range respond status must compile, src %q: %v", src, err)
+		}
+	}
+}
+
+func compileForTest(src string) (*Pipeline, error) {
+	f, err := cadishfile.Parse("test.cadish", []byte(src))
+	if err != nil {
+		return nil, err
+	}
+	return Compile(f.Sites[0])
 }
 
 func TestCompileErrorPosition(t *testing.T) {

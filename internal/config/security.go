@@ -24,6 +24,10 @@ type SecurityConfig struct {
 // `access_log` it lives in the leading global-options block ("{ … }" at the top of
 // the file). Returns (nil, nil) when absent. A malformed block is a positioned
 // error.
+//
+// GLOBAL-BLOCK CONSUMER: reads the top-level `security` directive from f.Global.Body —
+// keyword MUST be in cadishfile.GlobalBlockDirectives (the allowlist; a config-package
+// guard test enforces it). See CAD-62.
 func securityFromFile(f *cadishfile.File) (*SecurityConfig, error) {
 	if f == nil || f.Global == nil {
 		return nil, nil

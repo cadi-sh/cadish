@@ -26,6 +26,12 @@ cadish writes two things that **must** survive restarts:
 | `/var/lib/cadish/acme` | cached ACME certificates | Losing it re-issues every cert on restart and risks Let's Encrypt **rate limits**. |
 | `/var/cache/cadish` (your `cache { disk … }` path) | the NVMe cache tier | A cold cache after every restart hammers your origin. |
 
+The disk cache tier is **best-effort, not durable by design**: it is never
+`fsync`ed and survives a clean shutdown or a process crash but not a power loss
+(recent or torn objects simply re-fetch from the origin on the next lookup). It is a
+cache, not a store of record — never put data there you cannot re-fetch. See the
+full [durability contract](cache.md#durability-contract).
+
 The ACME cache directory resolves in this order (see [tls.md](tls.md)):
 `$CADISH_ACME_CACHE` → `/var/lib/cadish/acme` (when writable) →
 `$XDG_DATA_HOME/cadish/acme` → `~/.local/share/cadish/acme`. The `-acme-cache`

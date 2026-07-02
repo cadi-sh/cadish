@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -85,6 +86,29 @@ func (p *Pipeline) evalRateLimit(ctx *matchContext) *RateLimitHit {
 	return nil
 }
 
+// rateLimitIPv6PrefixBits is the prefix length an IPv6 client address is masked to
+// before it becomes a `key ip` rate-limit bucket dimension. An IPv6 client is
+// routinely handed a whole /64 (or larger) by its ISP, so keying on the full /128
+// would let one attacker rotate through the 2^64 addresses of a single /64 to evade a
+// per-client limit. Masking to /64 — the smallest routinely single-subscriber
+// allocation — collapses that /64 into ONE bucket. IPv4 is unaffected (full /32).
+const rateLimitIPv6PrefixBits = 64
+
+// maskClientIP canonicalizes a client IP into its `key ip` rate-limit bucket
+// dimension: an IPv4 address keys on its full /32; an IPv6 address is masked to
+// rateLimitIPv6PrefixBits (/64) so an attacker cannot rotate addresses within one /64
+// to escape a per-client limit. The address is unmapped first so a v4-mapped v6 and
+// its plain v4 form (the same client) never fork the bucket.
+func maskClientIP(addr netip.Addr) netip.Addr {
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if p, err := addr.Prefix(rateLimitIPv6PrefixBits); err == nil {
+			return p.Addr()
+		}
+	}
+	return addr
+}
+
 // bucketKey computes the per-request bucket key: a per-rule id prefix (so distinct
 // rules never collide) plus the keyed dimension. For key ip the dimension is the
 // resolved real client IP (decision #16, never the peer); for key header it is the
@@ -96,7 +120,7 @@ func (r *rateLimitRule) bucketKey(req *Request) string {
 	switch r.keyKind {
 	case rlKeyIP:
 		if req.RealClientIP.IsValid() {
-			dim = req.RealClientIP.String()
+			dim = maskClientIP(req.RealClientIP).String()
 		} else {
 			dim = "noip"
 		}

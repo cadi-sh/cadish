@@ -3,6 +3,7 @@ package edgedeploy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -20,6 +21,15 @@ type mockCF struct {
 	kvNamespaces []kvNamespace
 	// routes is the list returned by GET …/workers/routes.
 	routes []workerRoute
+	// failCreatePattern, when non-empty, makes POST /workers/routes fail for the route
+	// whose body "pattern" equals it (simulating a partway CF create failure).
+	failCreatePattern string
+	// failDeleteIDs is the set of route ids whose DELETE fails (simulating a cleanup that
+	// cannot fully complete). Nil => every delete succeeds.
+	failDeleteIDs map[string]bool
+	// routeSeq counts POST /workers/routes so each created route gets a UNIQUE id
+	// (route-1, route-2, …) — so rollback deletes are individually assertable.
+	routeSeq int
 }
 
 type recordedReq struct {
@@ -58,8 +68,20 @@ func (m *mockCF) handler() http.Handler {
 		case strings.HasSuffix(p, "/workers/routes") && r.Method == http.MethodGet:
 			m.ok(w, m.routes)
 		case strings.HasSuffix(p, "/workers/routes") && r.Method == http.MethodPost:
-			m.ok(w, workerRoute{ID: "route-new"})
+			var b map[string]string
+			_ = json.Unmarshal(body, &b)
+			if m.failCreatePattern != "" && b["pattern"] == m.failCreatePattern {
+				m.fail(w, 10020, "route create rejected: "+b["pattern"])
+				return
+			}
+			m.routeSeq++
+			m.ok(w, workerRoute{ID: fmt.Sprintf("route-%d", m.routeSeq)})
 		case strings.Contains(p, "/workers/routes/") && r.Method == http.MethodDelete:
+			id := p[strings.LastIndex(p, "/")+1:]
+			if m.failDeleteIDs[id] {
+				m.fail(w, 10021, "route delete rejected: "+id)
+				return
+			}
 			m.ok(w, map[string]string{"id": "deleted"})
 		default:
 			m.fail(w, 404, "unhandled "+r.Method+" "+p)
@@ -319,6 +341,221 @@ func lastRouteCreate(t *testing.T, m *mockCF) map[string]any {
 	}
 	t.Fatal("no POST /workers/routes recorded")
 	return nil
+}
+
+// routeCreate is one recorded POST /workers/routes, decoded: its pattern and whether it
+// carried a `script` (a worker route) or omitted it (a no-script carve-out/exclusion).
+type routeCreate struct {
+	pattern   string
+	hasScript bool
+}
+
+// routeCreates returns the decoded POST /workers/routes bodies in request order.
+func routeCreates(t *testing.T, m *mockCF) []routeCreate {
+	t.Helper()
+	var out []routeCreate
+	for _, r := range m.requests {
+		if r.method != http.MethodPost || !strings.HasSuffix(strings.Split(r.path, "?")[0], "/workers/routes") {
+			continue
+		}
+		var b map[string]any
+		if err := json.Unmarshal(r.body, &b); err != nil {
+			t.Fatalf("route create body JSON: %v", err)
+		}
+		_, hasScript := b["script"]
+		out = append(out, routeCreate{pattern: fmt.Sprint(b["pattern"]), hasScript: hasScript})
+	}
+	return out
+}
+
+// routeDeletes returns the route ids DELETEd, in request order.
+func routeDeletes(m *mockCF) []string {
+	var out []string
+	for _, r := range m.requests {
+		if r.method != http.MethodDelete {
+			continue
+		}
+		p := strings.Split(r.path, "?")[0]
+		if i := strings.Index(p, "/workers/routes/"); i >= 0 {
+			out = append(out, p[i+len("/workers/routes/"):])
+		}
+	}
+	return out
+}
+
+// TestEnableCreatesCarveOutsBeforeWorkerRoute pins the go-live ORDERING (D105): every
+// no-script exclusion (carve-out) route is created BEFORE the worker's `/*` route, so the
+// worker never goes live over paths that are not yet carved out.
+func TestEnableCreatesCarveOutsBeforeWorkerRoute(t *testing.T) {
+	m := &mockCF{t: t} // empty routes: everything gets created this run
+	c, srv := newTestClient(t, m)
+	defer srv.Close()
+
+	cfg := Config{
+		Zone:            "example.com",
+		WorkerName:      "w",
+		Routes:          []string{"example.com/*"},
+		RouteExclusions: []string{"example.com/transmit*", "example.com/broadcast*"},
+	}
+	if err := c.Enable(context.Background(), cfg); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+	creates := routeCreates(t, m)
+	if len(creates) != 3 {
+		t.Fatalf("expected 3 route creates, got %d: %+v", len(creates), creates)
+	}
+	// The single worker route (hasScript) must be LAST; both carve-outs precede it.
+	if !creates[len(creates)-1].hasScript {
+		t.Errorf("worker `/*` route must be created LAST, order = %+v", creates)
+	}
+	for _, rc := range creates[:len(creates)-1] {
+		if rc.hasScript {
+			t.Errorf("a carve-out must precede the worker route and carry no script, got %+v", rc)
+		}
+	}
+	if creates[len(creates)-1].pattern != "example.com/*" {
+		t.Errorf("last create should be the worker route example.com/*, got %q", creates[len(creates)-1].pattern)
+	}
+}
+
+// TestEnableCarveOutFailureAbortsBeforeWorkerRoute proves a carve-out create failure aborts
+// BEFORE the `/*` worker route is created and rolls back the carve-outs already made this run.
+func TestEnableCarveOutFailureAbortsBeforeWorkerRoute(t *testing.T) {
+	m := &mockCF{t: t, failCreatePattern: "example.com/broadcast*"} // 2nd carve-out fails
+	c, srv := newTestClient(t, m)
+	defer srv.Close()
+
+	cfg := Config{
+		Zone:            "example.com",
+		WorkerName:      "w",
+		Routes:          []string{"example.com/*"},
+		RouteExclusions: []string{"example.com/transmit*", "example.com/broadcast*"},
+	}
+	err := c.Enable(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("expected Enable to fail when a carve-out create fails")
+	}
+	if !strings.Contains(err.Error(), "example.com/broadcast*") {
+		t.Errorf("error should name the failing carve-out, got %v", err)
+	}
+	// No worker route may have been created (the `/*` route must never go live over a
+	// half-applied exclusion set).
+	for _, rc := range routeCreates(t, m) {
+		if rc.hasScript {
+			t.Errorf("no worker route may be created when a carve-out failed, got %+v", rc)
+		}
+	}
+	// The first carve-out (route-1) was created THIS run → it must be rolled back.
+	if got := routeDeletes(m); len(got) != 1 || got[0] != "route-1" {
+		t.Errorf("expected the created carve-out route-1 to be rolled back, deletes = %v", got)
+	}
+}
+
+// TestEnableWorkerRouteFailureCleansUpCarveOuts proves that when carve-outs succeed but the
+// `/*` worker route create fails, the carve-outs created this run are rolled back — the
+// operation leaves no partial state behind.
+func TestEnableWorkerRouteFailureCleansUpCarveOuts(t *testing.T) {
+	m := &mockCF{t: t, failCreatePattern: "example.com/*"} // the worker route fails
+	c, srv := newTestClient(t, m)
+	defer srv.Close()
+
+	cfg := Config{
+		Zone:            "example.com",
+		WorkerName:      "w",
+		Routes:          []string{"example.com/*"},
+		RouteExclusions: []string{"example.com/transmit*", "example.com/broadcast*"},
+	}
+	err := c.Enable(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("expected Enable to fail when the worker route create fails")
+	}
+	if !strings.Contains(err.Error(), "example.com/*") {
+		t.Errorf("error should name the failing worker route, got %v", err)
+	}
+	// Both carve-outs (route-1, route-2) created this run are rolled back, newest first.
+	got := routeDeletes(m)
+	if len(got) != 2 {
+		t.Fatalf("expected both carve-outs rolled back, deletes = %v", got)
+	}
+	if got[0] != "route-2" || got[1] != "route-1" {
+		t.Errorf("rollback should delete newest-first (route-2 then route-1), got %v", got)
+	}
+}
+
+// TestEnableCleanupResidueSurfacedInError proves an incomplete rollback (a delete that
+// itself fails) is surfaced in the returned error rather than swallowed.
+func TestEnableCleanupResidueSurfacedInError(t *testing.T) {
+	m := &mockCF{t: t, failCreatePattern: "example.com/*", failDeleteIDs: map[string]bool{"route-1": true}}
+	c, srv := newTestClient(t, m)
+	defer srv.Close()
+
+	cfg := Config{
+		Zone:            "example.com",
+		WorkerName:      "w",
+		Routes:          []string{"example.com/*"},
+		RouteExclusions: []string{"example.com/transmit*"},
+	}
+	err := c.Enable(context.Background(), cfg)
+	if err == nil {
+		t.Fatal("expected Enable to fail")
+	}
+	if !strings.Contains(err.Error(), "cleanup was incomplete") || !strings.Contains(err.Error(), "route-1") {
+		t.Errorf("an incomplete rollback must be surfaced (naming the stuck route), got %v", err)
+	}
+}
+
+// TestEnableReRunAfterFailureIsIdempotent proves Enable is re-runnable: after a failed run
+// was cleaned up, a second run (now with the CF create succeeding) creates the full set with
+// the carve-outs still ordered before the worker route, and creating nothing twice.
+func TestEnableReRunAfterFailureIsIdempotent(t *testing.T) {
+	cfg := Config{
+		Zone:            "example.com",
+		WorkerName:      "w",
+		Routes:          []string{"example.com/*"},
+		RouteExclusions: []string{"example.com/transmit*", "example.com/broadcast*"},
+	}
+
+	// Run 1: the worker route fails → carve-outs rolled back → clean slate.
+	m1 := &mockCF{t: t, failCreatePattern: "example.com/*"}
+	c1, s1 := newTestClient(t, m1)
+	defer s1.Close()
+	if err := c1.Enable(context.Background(), cfg); err == nil {
+		t.Fatal("run 1 was expected to fail")
+	}
+	if len(routeDeletes(m1)) != 2 {
+		t.Fatalf("run 1 should have rolled back its 2 carve-outs, deletes = %v", routeDeletes(m1))
+	}
+
+	// Run 2: nothing exists (rollback restored the pre-Enable state); the full set is created,
+	// carve-outs first, worker route last, each exactly once.
+	m2 := &mockCF{t: t}
+	c2, s2 := newTestClient(t, m2)
+	defer s2.Close()
+	if err := c2.Enable(context.Background(), cfg); err != nil {
+		t.Fatalf("run 2 (re-run) should succeed: %v", err)
+	}
+	creates := routeCreates(t, m2)
+	if len(creates) != 3 {
+		t.Fatalf("re-run should create all 3 routes, got %d: %+v", len(creates), creates)
+	}
+	if !creates[2].hasScript || creates[0].hasScript || creates[1].hasScript {
+		t.Errorf("re-run must keep carve-outs-first ordering, got %+v", creates)
+	}
+
+	// Run 3: everything already present → a further re-run is a no-op (idempotent).
+	m3 := &mockCF{t: t, routes: []workerRoute{
+		{ID: "r1", Pattern: "example.com/*", Script: "w"},
+		{ID: "x1", Pattern: "example.com/transmit*", Script: ""},
+		{ID: "x2", Pattern: "example.com/broadcast*", Script: ""},
+	}}
+	c3, s3 := newTestClient(t, m3)
+	defer s3.Close()
+	if err := c3.Enable(context.Background(), cfg); err != nil {
+		t.Fatalf("run 3 (all present) should succeed: %v", err)
+	}
+	if n := m3.count(http.MethodPost, "/workers/routes"); n != 0 {
+		t.Errorf("a fully-enabled re-run must create nothing, got %d creates", n)
+	}
 }
 
 func TestDeploySurfacesAPIError(t *testing.T) {

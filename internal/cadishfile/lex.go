@@ -133,6 +133,16 @@ type lexer struct {
 	// current line yet (used to attach BlankBefore and to know where comments
 	// begin).
 	atLineStart bool
+
+	// phClose is a precomputed placeholder-match table over src, indexed by byte
+	// offset. For a byte offset i where src[i] == '{', phClose[i] is the byte
+	// offset just past the '}' that closes a brace-balanced, whitespace-free run
+	// starting at i (i.e. the run is a placeholder like "{$VAR}", "{device}" or
+	// "{http.X-Foo}"), or -1 if the '{' does not begin such a run. Every other
+	// offset is -1. This table lets looksLikePlaceholder and scanPlaceholder
+	// answer in O(1)/consume-once time so tokenizing a whitespace-free run of
+	// braces is linear overall rather than O(n^2). See computePlaceholderMatches.
+	phClose []int32
 }
 
 // newLexer constructs a lexer over src with the given filename (used only for
@@ -141,7 +151,43 @@ func newLexer(file string, src []byte) *lexer {
 	s := string(src)
 	// Discard a leading UTF-8 byte order mark if present.
 	s = strings.TrimPrefix(s, "\uFEFF")
-	return &lexer{src: s, file: file, line: 1, col: 1, atLineStart: true}
+	return &lexer{src: s, file: file, line: 1, col: 1, atLineStart: true, phClose: computePlaceholderMatches(s)}
+}
+
+// computePlaceholderMatches builds the placeholder-match table described on
+// lexer.phClose in a single left-to-right pass over src (amortized O(1) per
+// byte, so O(len(src)) total). It matches braces with a stack, exactly
+// reproducing the "first depth returns to 0 before any whitespace/control or
+// EOF" decision that looksLikePlaceholder/scanPlaceholder used to recompute per
+// call. Whitespace and disallowed control characters terminate a placeholder
+// run, so they clear the open-brace stack: any '{' still open across such a
+// character can never form a placeholder and keeps its -1 sentinel.
+func computePlaceholderMatches(src string) []int32 {
+	close := make([]int32, len(src))
+	for i := range close {
+		close[i] = -1
+	}
+	// stack holds byte offsets of '{' that have not yet been matched within the
+	// current whitespace-free run.
+	var stack []int
+	for i := 0; i < len(src); {
+		r, w := utf8.DecodeRuneInString(src[i:])
+		switch {
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r' || isDisallowedControl(r):
+			// Whitespace/control ends any open run; matches cannot cross it.
+			stack = stack[:0]
+		case r == '{':
+			stack = append(stack, i)
+		case r == '}':
+			if n := len(stack); n > 0 {
+				open := stack[n-1]
+				stack = stack[:n-1]
+				close[open] = int32(i + w) // one byte past the closing '}'
+			}
+		}
+		i += w
+	}
+	return close
 }
 
 // tokenize lexes the entire input into a slice of tokens terminated by a single
@@ -303,28 +349,13 @@ func (l *lexer) next() (Token, error) {
 
 // looksLikePlaceholder reports whether the "{" at the current position begins a
 // placeholder token (a brace-balanced run with no interior whitespace), as
-// opposed to a block-opening brace. It does not consume input.
+// opposed to a block-opening brace. It does not consume input. The answer is a
+// precomputed O(1) table lookup (see lexer.phClose / computePlaceholderMatches);
+// it is equivalent to scanning forward until the brace run first balances to
+// depth 0, but without the per-'{' forward scan that made a whitespace-free run
+// of braces O(n^2) to tokenize.
 func (l *lexer) looksLikePlaceholder() bool {
-	depth := 0
-	for i := l.pos; i < len(l.src); {
-		r, w := utf8.DecodeRuneInString(l.src[i:])
-		i += w
-		if isDisallowedControl(r) {
-			return false // control char before close => not a placeholder
-		}
-		switch r {
-		case ' ', '\t', '\n', '\r':
-			return false // whitespace before close => block brace
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return true
-			}
-		}
-	}
-	return false // never closed => treat as block brace
+	return l.pos < len(l.phClose) && l.phClose[l.pos] >= 0
 }
 
 // isLineContinuation reports whether the backslash at the current position is
@@ -450,33 +481,19 @@ func (l *lexer) lexWord() Token {
 // "{device}", and "{http.X-Foo}" as single word tokens while leaving a real
 // block-opening "{" to next().
 func (l *lexer) scanPlaceholder() (string, bool) {
-	// Save state so we can roll back if this is not a placeholder.
-	savePos, saveLine, saveCol := l.pos, l.line, l.col
-	var b strings.Builder
-	depth := 0
-	for {
-		r, w := l.peekRune()
-		if w == 0 {
-			// unterminated: not a placeholder, roll back
-			l.pos, l.line, l.col = savePos, saveLine, saveCol
-			return "", false
-		}
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' || isDisallowedControl(r) {
-			// whitespace or a disallowed control char inside braces => not a
-			// placeholder, roll back (a control char is then rejected by next()).
-			l.pos, l.line, l.col = savePos, saveLine, saveCol
-			return "", false
-		}
-		b.WriteRune(l.advance())
-		if r == '{' {
-			depth++
-		} else if r == '}' {
-			depth--
-			if depth == 0 {
-				return b.String(), true
-			}
-		}
+	if l.pos >= len(l.phClose) || l.phClose[l.pos] < 0 {
+		// Not the start of a placeholder run; consume nothing.
+		return "", false
 	}
+	end := int(l.phClose[l.pos])
+	start := l.pos
+	// A placeholder run contains no whitespace (whitespace terminates it), so it
+	// spans no newlines; advancing rune-by-rune to end updates the column exactly
+	// as the previous per-rune scan did, and each byte is consumed exactly once.
+	for l.pos < end {
+		l.advance()
+	}
+	return l.src[start:end], true
 }
 
 // lexQuoted reads a double-quoted string. Inner spaces are preserved; "\"" is an

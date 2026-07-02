@@ -24,11 +24,20 @@ package peerorigin
 
 import (
 	"context"
+	"io"
 	"net/http"
 
 	"github.com/cadi-sh/cadish/internal/lb"
 	"github.com/cadi-sh/cadish/internal/origin"
 )
+
+// maxPeerNegativeDrain bounds how much of a peer's NEGATIVE (404/410) body we read
+// back before closing it. net/http only recycles a keep-alive connection whose
+// response body was read to EOF, so draining lets the peer connection be reused on
+// a miss instead of being torn down every time; the cap keeps a pathologically
+// large negative body from pinning the read (an over-cap body simply forfeits reuse,
+// exactly as a bare Close did). A peer 404 is a small error page — 64 KiB covers it.
+const maxPeerNegativeDrain = 64 << 10
 
 // PeerOrigin fetches an object from the owning peer cadish node.
 type PeerOrigin struct {
@@ -135,12 +144,25 @@ func (p *PeerOrigin) Fetch(ctx context.Context, req *origin.Request) (*origin.Re
 	// D15) rather than ErrNotFound. In the read-through context a peer's negative is
 	// just a cache MISS ("the peer doesn't have it") — never an authoritative answer
 	// to cache here — so drain+close it and surface ErrNotFound, letting the chain
-	// fall through to the real origin exactly as before D15.
+	// fall through to the real origin exactly as before D15. Drain (bounded) BEFORE
+	// Close so the peer's keep-alive connection is reused on a miss rather than torn
+	// down: a bare Close on an unread body makes net/http discard the connection, so
+	// every peer-miss would cost a fresh dial.
 	if resp != nil && resp.Negative {
 		if resp.Body != nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPeerNegativeDrain))
 			resp.Body.Close()
 		}
 		return nil, origin.ErrNotFound
+	}
+	// Mark the response as peer-sourced (#7) so the server can honor the per-cluster
+	// `peer_store` knob (CAD-52): with `peer_store none` a peer read-through is
+	// served-through but NOT teed into this node's local cache. A chain.Chain returns
+	// the answering origin's *Response verbatim, so this flag reaches the server only
+	// when the peer — not the real-origin fall-through — answered. resp is non-nil here
+	// (the peer pool returns a non-nil positive response with a nil error).
+	if resp != nil {
+		resp.FromPeer = true
 	}
 	return resp, nil
 }

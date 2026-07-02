@@ -60,11 +60,12 @@ func (u *Upstream) HealthSnapshot() UpstreamHealth {
 	}
 	for _, b := range backends {
 		b.mu.Lock()
+		eu := b.ejectUntilNanos.Load()
 		bh := BackendHealth{
 			ID:         b.id,
 			BaseURL:    b.baseURL,
 			Healthy:    b.fsm.healthy(),
-			Ejected:    b.ejectUntil.After(now),
+			Ejected:    eu != 0 && now.UnixNano() < eu,
 			InFlight:   b.inflight.Load(),
 			ConsecFail: b.consecFail,
 		}

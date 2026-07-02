@@ -267,7 +267,7 @@ func TestSecurityNotInEdgeIR(t *testing.T) {
 }
 `)
 	// The `ip` matcher projects as a SERVER-ONLY view carrying no IP/CIDR data.
-	em, ok := p.EdgeMatchers()["office"]
+	em, ok := p.ViewMatchers()["office"]
 	if !ok {
 		t.Fatal("the @office ip matcher must be projected (server-only) so an ip-scoped directive fails closed")
 	}

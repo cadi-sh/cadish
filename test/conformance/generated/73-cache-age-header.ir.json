@@ -66,12 +66,24 @@
             "name": "X-CF-Cache-Age"
           }
         ]
+      },
+      {
+        "scope": {
+          "always": true
+        },
+        "ops": [
+          {
+            "op": "cache_ttl_remaining",
+            "name": "X-TTL"
+          }
+        ]
       }
     ]
   },
   "deliver": {
     "cacheStatusHeader": "X-Cache",
-    "cacheAgeHeader": "X-CF-Cache-Age"
+    "cacheAgeHeader": "X-CF-Cache-Age",
+    "cacheTtlRemainingHeader": "X-TTL"
   },
   "usesGeo": false,
   "edge": {

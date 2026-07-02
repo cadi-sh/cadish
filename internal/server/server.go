@@ -44,6 +44,7 @@ import (
 	"github.com/cadi-sh/cadish/internal/pipeline"
 	"github.com/cadi-sh/cadish/internal/proxyproto"
 	"github.com/cadi-sh/cadish/internal/ratelimit"
+	"github.com/cadi-sh/cadish/internal/safe"
 	"github.com/cadi-sh/cadish/internal/tlsacme"
 )
 
@@ -495,9 +496,20 @@ type Server struct {
 	// reload mutates the TLS manager's state) and immutable thereafter.
 	tlsBoundAtStart bool
 
+	// clusterListenAtStart is the set of dedicated peer-listener addresses (`cluster {
+	// listen … }`) bound at STARTUP. Like the :443 listener, these are fixed for the
+	// process lifetime — a reload that adds/removes/changes a `cluster listen` address
+	// cannot rebind the socket, so ApplyConfig WARNs (warnReloadFootguns) rather than
+	// silently ignoring the change. Captured in NewServer, immutable thereafter.
+	clusterListenAtStart []string
+
 	mu sync.Mutex
 	// tlsServers is the live TLS server pair (nil in plain-HTTP mode).
 	tlsServers *tlsacme.Servers
+	// peerServers are the dedicated cluster peer-listener HTTP servers (one per distinct
+	// `cluster { listen … }` address), opened once at ListenAndServe and drained by
+	// Shutdown. Empty when no site declares a peer listener. Guarded by mu.
+	peerServers []*http.Server
 	// poolsCancel stops the CURRENT config's SHARED (non-pool) background workers — the
 	// K8s client + cluster memberships, which are not diffed across a reload. Reload
 	// starts the new config's shared workers under a fresh child of servingCtx, then
@@ -562,6 +574,18 @@ func NewServer(cfg *config.Config, httpAddr string, opts Options) (*Server, erro
 	// manager's host state: mgr.NeedsTLS() here is exactly what ListenAndServe uses to
 	// decide whether to bind :443 (true for an ACME/static startup site or ForceTLS).
 	s.tlsBoundAtStart = s.NeedsTLS()
+	s.clusterListenAtStart = cfg.ClusterListenAddrs()
+	// Cluster peer-port reachability (CAD-43), the AUTHORITATIVE check: validate each
+	// `cluster { self … }` port against the listeners this process will ACTUALLY open
+	// (the real -addr / -https-addr flags + any `cluster listen`), so a standalone-TLS
+	// config whose peers can never reach this node fails `cadish run` loudly at startup
+	// instead of degrading to "every node isolated" at runtime. `cadish check` runs the
+	// SAME cluster.Config.ValidatePeerReachable with the default ports (see
+	// config.validateClusterReachability) — the check↔run parity guarantee.
+	if err := s.validateClusterReachability(); err != nil {
+		s.cancel()
+		return nil, err
+	}
 	// Start the config's background workers now (fail-fast): when a k8s:// target
 	// exists this blocks on the informer cache sync and FAILS construction if the
 	// API is unreachable or RBAC is missing, rather than serving empty pools. Static
@@ -711,6 +735,11 @@ func (s *Server) SetForceRedirectHosts(hosts []string) {
 // (hardened TLS); otherwise it binds a single plain-HTTP listener. A clean shutdown
 // returns nil.
 func (s *Server) ListenAndServe() error {
+	// Open the dedicated cluster peer listener(s) first (CAD-43). A bind failure here
+	// aborts startup before the data plane binds, surfacing the error to the caller.
+	if err := s.startPeerListeners(); err != nil {
+		return err
+	}
 	if s.NeedsTLS() {
 		// Background workers were started in NewServer (fail-fast).
 		servers := s.mgr.BuildServers(s.handler, s.httpAddr, s.httpsAddr)
@@ -842,7 +871,9 @@ func (s *Server) stopRemovedPools(live *config.Config) {
 	s.mu.Unlock()
 	for _, r := range removed {
 		s.drainWG.Add(1)
-		go s.drainPool(r.pool, r.cancel, grace)
+		// Panic-isolated (F5): a crash in a pool drain must not take the process down.
+		// drainPool's own `defer drainWG.Done()` still fires on unwind before the guard.
+		safe.Go(s.log, "server.drainPool", func() { s.drainPool(r.pool, r.cancel, grace) })
 	}
 }
 
@@ -958,6 +989,17 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 		if herr := tlsSrv.HTTPS.Shutdown(ctx); herr != nil && err == nil {
 			err = herr
+		}
+	}
+
+	// Drain the dedicated cluster peer listener(s), if any (CAD-43), under the caller's
+	// deadline before tearing down the handler/stores an in-flight peer read may touch.
+	s.mu.Lock()
+	peers := append([]*http.Server(nil), s.peerServers...)
+	s.mu.Unlock()
+	for _, ps := range peers {
+		if perr := ps.Shutdown(ctx); perr != nil && err == nil {
+			err = perr
 		}
 	}
 
@@ -1116,13 +1158,14 @@ func (s *Server) ApplyConfig(next *config.Config) error {
 		}
 	}
 	grace := reloadDrainGrace // read once, here, so the goroutine doesn't race the var
-	go func() {
+	// Panic-isolated (F5): the detached grace-teardown must not crash the process on a panic.
+	safe.Go(s.log, "server.reloadDrainTeardown", func() {
 		// Let in-flight requests on the previous routing drain off any removed store.
 		time.Sleep(grace)
 		if cerr := old.CloseExcept(keep); cerr != nil && s.log != nil {
 			s.log.Warn("cadish reload: closing old config", "err", cerr)
 		}
-	}()
+	})
 
 	if s.log != nil {
 		s.log.Info("cadish config applied", "config", next.ConfigPath, "sites", s.handler.siteCount())
@@ -1162,6 +1205,36 @@ func (s *Server) warnReloadFootguns(next, old *config.Config) {
 				"hosts", strings.Join(hosts, ", "))
 		}
 	}
+	// #3 the dedicated cluster peer listener set (`cluster { listen … }`) changed. Like the
+	// :443 listener, peer listeners are bound once at startup and NOT rebound on reload, so a
+	// changed set is silently NOT applied — the old listener keeps serving and a new/removed
+	// address is ignored. WARN so the operator knows a restart is required.
+	if !sameStringSet(next.ClusterListenAddrs(), s.clusterListenAtStart) {
+		s.log.Warn("cadish reload: `cluster listen` address change is ignored until restart (peer listeners are bound at startup, like the :443 listener); the running node keeps its old peer listener(s)",
+			"running", strings.Join(s.clusterListenAtStart, ", "),
+			"new", strings.Join(next.ClusterListenAddrs(), ", "))
+	}
+}
+
+// sameStringSet reports whether a and b contain the same elements (order-insensitive).
+// Used to detect a reload-time change to the fixed `cluster listen` address set.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]int, len(a))
+	for _, s := range a {
+		seen[s]++
+	}
+	for _, s := range b {
+		seen[s]--
+	}
+	for _, n := range seen {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // tlsHostsNeedingTLS returns every host across sites that terminates TLS (ACME or a

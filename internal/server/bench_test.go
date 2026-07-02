@@ -119,6 +119,72 @@ func BenchmarkServeHTTPHit(b *testing.B) {
 	}
 }
 
+// benchCfgFeatured exercises the deliver phase that benchCfg's minimal config skips:
+// a `route` rule (so EvalRequest resolves a non-default upstream, and EvalDeliver
+// must NOT re-resolve it — F2), an `encode` policy + `cors` directive (whose decision
+// structs are shared not re-allocated per HIT — F4; and whose negotiation runs the
+// Accept-Encoding scan — F5), and several response `header` rules incl. `+cache_status`
+// (so the `+cache_*` surfacing walk runs — F6). A regression in any of those surfaces
+// as an allocs/op or ns/op change here that the plain BenchmarkServeHTTPHit misses.
+const benchCfgFeatured = `bench.local {
+	cache { ram 256MiB }
+	upstream backend { to %s }
+	cache_ttl default ttl 300s
+	@static path /asset*
+	route @static -> backend
+	encode gzip
+	cors *
+	header +cache_status X-Cache
+	header X-Frame-Options DENY
+	header X-Content-Type-Options nosniff
+}
+`
+
+// BenchmarkServeHTTPHitFeatured is BenchmarkServeHTTPHit with the fuller config
+// above so the deliver-phase quick-wins (F2/F4/F5/F6) are on the measured path. The
+// request advertises an Accept-Encoding the configured codec does NOT satisfy
+// (`br` vs the configured `gzip`), so negotiateEncoding runs its full scan but no
+// compression engages — keeping the measurement on the deliver LOGIC, not gzip
+// throughput.
+func BenchmarkServeHTTPHitFeatured(b *testing.B) {
+	for _, size := range []int{1 << 10, 64 << 10} {
+		b.Run(sizeName(size), func(b *testing.B) {
+			origin := benchOrigin(b, size)
+			h, _ := benchHandler(b, benchCfgFeatured, origin.URL)
+
+			// Prime the cache with one MISS so subsequent serves are HITs.
+			req := httptest.NewRequest(http.MethodGet, "http://bench.local/asset", nil)
+			req.Host = "bench.local"
+			prime := httptest.NewRecorder()
+			h.ServeHTTP(prime, req)
+			if prime.Code != http.StatusOK {
+				b.Fatalf("prime: got status %d", prime.Code)
+			}
+
+			rw := newDiscardRW()
+			hitReq := httptest.NewRequest(http.MethodGet, "http://bench.local/asset", nil)
+			hitReq.Host = "bench.local"
+			hitReq.Header.Set("Accept-Encoding", "br, deflate")
+
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rw.reset()
+				h.ServeHTTP(rw, hitReq)
+			}
+			b.StopTimer()
+			if rw.status != http.StatusOK {
+				b.Fatalf("hit: got status %d", rw.status)
+			}
+			// Guard: the deliver phase actually ran its feature ops.
+			if rw.hdr.Get("X-Cache") == "" || rw.hdr.Get("X-Frame-Options") == "" {
+				b.Fatalf("deliver ops missing: X-Cache=%q XFO=%q", rw.hdr.Get("X-Cache"), rw.hdr.Get("X-Frame-Options"))
+			}
+		})
+	}
+}
+
 // BenchmarkServeHTTPHitParallel measures the HIT path under concurrency to surface
 // any lock contention in the freshness index, the cache RAM-tier shard locks, and
 // the metrics atomics. Each goroutine owns its own ResponseWriter and request.

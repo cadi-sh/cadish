@@ -296,3 +296,47 @@ func containsStr(xs []string, want string) bool {
 	}
 	return false
 }
+
+// NewManager builds and validates the DNS-01 provider fail-closed (CAD-27): a valid
+// cloudflare provider is accepted (HasDNSProvider true), an unknown provider or an
+// empty token aborts construction. No provider ⇒ HasDNSProvider false.
+func TestNewManager_DNSProvider(t *testing.T) {
+	base := SiteTLS{Mode: ModeACME, Email: "me@x.io"}
+
+	// Valid: cloudflare + token.
+	cfg := base
+	cfg.DNSProvider = "cloudflare"
+	cfg.DNSProviderToken = "tok"
+	m, err := NewManager([]SiteConfig{{Hosts: []string{"example.com", "*.example.com"}, TLS: cfg}}, Options{CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("valid dns_provider: %v", err)
+	}
+	if !m.HasDNSProvider() {
+		t.Error("HasDNSProvider = false, want true")
+	}
+
+	// No provider ⇒ not configured.
+	m2, err := NewManager([]SiteConfig{{Hosts: []string{"example.com"}, TLS: base}}, Options{CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.HasDNSProvider() {
+		t.Error("HasDNSProvider = true with no provider configured, want false")
+	}
+
+	// Unknown provider ⇒ construction error.
+	bad := base
+	bad.DNSProvider = "route53"
+	bad.DNSProviderToken = "tok"
+	if _, err := NewManager([]SiteConfig{{Hosts: []string{"example.com"}, TLS: bad}}, Options{CacheDir: t.TempDir()}); err == nil {
+		t.Error("unknown provider: want construction error, got nil")
+	}
+
+	// Empty token (unset env var at run time) ⇒ construction error.
+	notok := base
+	notok.DNSProvider = "cloudflare"
+	notok.DNSProviderToken = ""
+	if _, err := NewManager([]SiteConfig{{Hosts: []string{"example.com"}, TLS: notok}}, Options{CacheDir: t.TempDir()}); err == nil {
+		t.Error("empty token: want construction error, got nil")
+	}
+}

@@ -107,6 +107,11 @@ func (c *Config) buildStore(site *cadishfile.Site) (*cache.Store, error) {
 	rc := cache.DefaultRouterConfig(diskDir)
 	rc.RAMMaxBytes = ramBytes
 	rc.DiskMaxBytes = diskBytes
+	// Let the in-flight buffering budget track the CONFIGURED RAM tier size (NewStore
+	// resolves 0 -> RAMMaxBytes/4, M7). DefaultRouterConfig's budget is sized for the
+	// default 44GiB tier; leaving it fixed while overriding RAMMaxBytes to a smaller
+	// value would leave a budget looser than the tier, defeating the OOM guard.
+	rc.RAMInflightBudget = 0
 	if len(tierExt) > 0 {
 		rc.TierExtensions = tierExt
 	}
@@ -171,6 +176,42 @@ func parseCacheBlock(site *cadishfile.Site) (ramBytes, diskBytes int64, diskDir 
 		}
 	}
 	return ramBytes, diskBytes, diskDir, tierExt, nil
+}
+
+// DiskBudgetFromNodes returns the effective disk-tier budget a body scope would
+// build: the SIZE of the last parseable `disk PATH SIZE` inside any `cache { … }`
+// block in nodes (last wins, matching parseCacheBlock / buildStore), or 0 when no
+// disk line configures one. The second result reports whether a `disk` directive
+// with a valid size was seen (false ⇒ the returned 0 is the default, not an
+// explicit `disk PATH 0`).
+//
+// Unlike parseCacheBlock (the strict, *Site-taking build path that hard-errors on
+// the FIRST malformed entry), this is TOLERANT: it skips `disk` lines that are
+// missing a size or carry an unparseable one, so a check pass can compute the same
+// "is the budget 0?" notion buildStore uses over a raw []Node — including the
+// global scope — without aborting on entries that are reported separately (e.g. as
+// invalid-size). It is the shared source of truth for that budget so the check
+// path can never drift from the runtime.
+func DiskBudgetFromNodes(nodes []cadishfile.Node) (int64, bool) {
+	var diskBytes int64
+	var configured bool
+	for _, n := range nodes {
+		d, ok := n.(*cadishfile.Directive)
+		if !ok || d.Name != "cache" {
+			continue
+		}
+		for _, bn := range d.Block {
+			bd, ok := bn.(*cadishfile.Directive)
+			if !ok || bd.Name != "disk" || len(bd.Args) < 2 {
+				continue
+			}
+			if v, err := ParseSize(bd.Args[1].Raw); err == nil {
+				diskBytes = v
+				configured = true
+			}
+		}
+	}
+	return diskBytes, configured
 }
 
 // normalizeExt lower-cases an extension token and ensures a single leading dot, so

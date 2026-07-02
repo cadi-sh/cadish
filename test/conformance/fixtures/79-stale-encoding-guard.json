@@ -1,0 +1,78 @@
+{
+  "name": "79-stale-encoding-guard",
+  "cadishfile": "stale.example.com {\n    @all path /*\n    respond on_error @all 503 \"maintenance\" content_type \"text/plain; charset=utf-8\"\n    cache_key host path\n    cache_ttl default ttl 1m grace 5m max_stale 24h\n    header +cache_status X-Cache\n}",
+  "cases": [
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["gzip"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["gzip;q=0, br"] } },
+      "origin": { "status": 503, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip",
+      "outageStatus": 503
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a" },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["gzip;q=0;level=1"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["gzip;q=0.5"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["br;q=0.8", "gzip"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["br", "gzip;q=0"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    },
+    {
+      "request": { "method": "GET", "host": "stale.example.com", "path": "/a", "header": { "Accept-Encoding": ["gzip;\u212a=1;q=0"] } },
+      "origin": { "status": 200, "header": { "Content-Type": ["text/html"] } },
+      "cacheStatus": "MISS",
+      "originFailed": true,
+      "salvageable": true,
+      "salvageEncoding": "gzip"
+    }
+  ]
+}

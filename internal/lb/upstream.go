@@ -13,6 +13,7 @@ import (
 
 	"github.com/cadi-sh/cadish/internal/origin"
 	"github.com/cadi-sh/cadish/internal/origin/httporigin"
+	"github.com/cadi-sh/cadish/internal/safe"
 )
 
 // ErrNoBackend is returned by Fetch when no eligible backend could serve the
@@ -54,16 +55,25 @@ type backend struct {
 	mu         sync.Mutex
 	fsm        *healthFSM
 	consecFail int
-	ejectUntil time.Time
+	// ejectUntilNanos mirrors the passive-ejection deadline as a lock-free atomic
+	// (UnixNano; 0 == not ejected). eligible() reads it — and the FSM health flag —
+	// WITHOUT b.mu, because pickLeastConn calls eligible for EVERY backend on EVERY
+	// request and b.mu otherwise serialized the whole pick against health/ejection
+	// writers. The writers (passiveSuccess/passiveFailure) still hold b.mu for the
+	// consecFail bookkeeping and update this mirror inside that critical section, so the
+	// atomic never lags the authoritative state a reader could act on.
+	ejectUntilNanos atomic.Int64
 }
 
+// eligible reports whether this backend may currently serve a request. It is LOCK-FREE
+// (two atomic reads: the FSM health flag and the ejection deadline), so the per-request
+// pick never contends b.mu with the health/ejection writers.
 func (b *backend) eligible(now time.Time) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !b.fsm.healthy() {
 		return false
 	}
-	return !b.ejectUntil.After(now)
+	eu := b.ejectUntilNanos.Load()
+	return eu == 0 || now.UnixNano() >= eu
 }
 
 func (b *backend) underCap(max int) bool {
@@ -73,7 +83,7 @@ func (b *backend) underCap(max int) bool {
 func (b *backend) passiveSuccess() {
 	b.mu.Lock()
 	b.consecFail = 0
-	b.ejectUntil = time.Time{}
+	b.ejectUntilNanos.Store(0)
 	b.mu.Unlock()
 }
 
@@ -81,7 +91,7 @@ func (b *backend) passiveFailure(threshold int, now time.Time, dur time.Duration
 	b.mu.Lock()
 	b.consecFail++
 	if b.consecFail >= threshold {
-		b.ejectUntil = now.Add(dur)
+		b.ejectUntilNanos.Store(now.Add(dur).UnixNano())
 	}
 	b.mu.Unlock()
 }
@@ -252,7 +262,9 @@ func (u *Upstream) hasDynamic() bool {
 func (u *Upstream) Start(ctx context.Context) {
 	u.startOnce.Do(func() {
 		if u.cfg.Health != nil {
-			go u.healthLoop(ctx)
+			// Panic-isolated (F5): a crash in the probe loop must not kill the process. The lb
+			// package has no logger, so recovery is counted (safe.Recovered) but not logged.
+			safe.Go(nil, "lb.healthLoop", func() { u.healthLoop(ctx) })
 		}
 		if u.hasDynamic() {
 			if u.endpointResolver != nil {
@@ -278,7 +290,7 @@ func (u *Upstream) Start(ctx context.Context) {
 					}()
 				}
 			}
-			go u.resolveLoop(ctx)
+			safe.Go(nil, "lb.resolveLoop", func() { u.resolveLoop(ctx) })
 		}
 	})
 }
@@ -338,19 +350,30 @@ func (u *Upstream) probeAll(ctx context.Context) {
 	for _, b := range backends {
 		wg.Add(1)
 		go func(b *backend) {
+			// Registered FIRST so it runs LAST on unwind: wg.Done still fires on a probe panic
+			// (no leaked WaitGroup) and the panic is contained instead of crashing the process (F5).
+			defer safe.Recover(nil, "lb.probeOnce")
 			defer wg.Done()
-			b.probeOnce(ctx, u.probeDoer, u.cfg.Health)
+			b.probeOnce(ctx, u.probeDoer, u.cfg.Health, u.cfg.probeHost(b.isHTTPS()))
 		}(b)
 	}
 	wg.Wait()
 }
 
-// probeOnce runs a single health probe against this backend.
-func (b *backend) probeOnce(ctx context.Context, doer Doer, spec *HealthSpec) {
+// probeOnce runs a single health probe against this backend. host is the Host
+// header to send, pre-resolved by the caller (Config.probeHost).
+func (b *backend) probeOnce(ctx context.Context, doer Doer, spec *HealthSpec, host string) {
 	if spec == nil {
 		return
 	}
-	probe(ctx, doer, b.baseURL, spec, &b.mu, b.fsm)
+	probe(ctx, doer, b.baseURL, host, spec, &b.mu, b.fsm)
+}
+
+// isHTTPS reports whether this backend's probe rides TLS, so probeHost knows
+// whether the HTTPS-only `sni` rung of the defaulting chain applies. A backend
+// built without a target (hand-constructed in tests) is treated as plaintext.
+func (b *backend) isHTTPS() bool {
+	return b.target != nil && b.target.ConnScheme == "https"
 }
 
 // snapshot returns the current backend set, ring, and id index under a read
@@ -637,11 +660,21 @@ func (u *Upstream) shardKey(ctx context.Context, req *origin.Request) (string, b
 	}
 }
 
+// rrIndex maps a round-robin cursor value and a walk offset onto a backend
+// index in [0,n). The modulo is taken in uint64 space before narrowing to int:
+// int(counter) alone can be negative once the atomic cursor's low bits exceed
+// MaxInt (reachable on a 32-bit build after ~2.1B picks on a long-lived proxy),
+// which would make the raw index negative and panic the slice access. Callers
+// guarantee n > 0.
+func rrIndex(counter uint64, i, n int) int {
+	return int((counter + uint64(i)) % uint64(n))
+}
+
 func (u *Upstream) pickRoundRobin(backends []*backend, ok func(*backend) bool) *backend {
 	n := len(backends)
-	start := int(u.rr.Add(1) - 1)
+	start := u.rr.Add(1) - 1
 	for i := 0; i < n; i++ {
-		b := backends[(start+i)%n]
+		b := backends[rrIndex(start, i, n)]
 		if ok(b) {
 			return b
 		}
@@ -756,6 +789,33 @@ type HostHeaderPolicy struct {
 	Policy httporigin.HostPolicy
 	// Value is the fixed Host for httporigin.HostFixed; ignored otherwise.
 	Value string
+}
+
+// probeHost resolves the Host header an active health probe sends to a backend,
+// per the CAD-44 defaulting chain (highest priority first):
+//
+//  1. the explicit `health … host <name>` token;
+//  2. the upstream's `host_header <value>` when it is a FIXED value — `preserve`
+//     forwards the (absent) client Host and `origin` sends the `to` host, so neither
+//     names a vhost for an IP-fronted origin;
+//  3. for an HTTPS probe only, the upstream's `sni <name>` — the same name already
+//     advertised in the ClientHello, so the Host matches the certificate's vhost;
+//  4. otherwise "" — leave req.Host as the Go default (the `to` host), the historical
+//     behavior, byte-for-byte unchanged for a pool that sets none of the above.
+//
+// https reports whether THIS backend's probe rides TLS: SNI is meaningless on a
+// plaintext probe, so rung 3 is skipped for an HTTP backend.
+func (c *Config) probeHost(https bool) string {
+	if c.Health != nil && c.Health.Host != "" {
+		return c.Health.Host
+	}
+	if c.HostHeader.Policy == httporigin.HostFixed && c.HostHeader.Value != "" {
+		return c.HostHeader.Value
+	}
+	if https && c.SNI != "" {
+		return c.SNI
+	}
+	return ""
 }
 
 // hostAwareOriginFactory builds the default OriginFactory closing over the pool's
