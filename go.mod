@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.24
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.104.0
 	github.com/aws/smithy-go v1.27.1
-	github.com/klauspost/compress v1.18.6
+	github.com/klauspost/compress v1.19.0
 	github.com/oschwald/maxminddb-golang/v2 v2.4.0
 	go.uber.org/automaxprocs v1.6.0
 	golang.org/x/crypto v0.53.0
